@@ -128,6 +128,8 @@ Comparison replay now derives delivery from complete journals. New run receipts 
 echoed provider credentials; the regression uses a synthetic credential.
 Consultation replay checks the reconstructed input against the captured provider request
 before interpreting its response.
+Outcome replay now preserves a recorded context-limit refusal and distinguishes it from
+a missing answer.
 
 ## 2.4.0 release
 

@@ -443,8 +443,8 @@ async function replayReport(path: string) {
 				return unavailable;
 			}
 			if (receipt.replay !== undefined) return receipt.replay;
-			if (receipt.noResponse !== undefined && receipt.normalized?.ok === false && receipt.normalized.kind === "unavailable") {
-				return receipt.normalized; // The capture retained a transport failure, not a response to reinterpret.
+			if (receipt.noResponse !== undefined && receipt.normalized?.ok === false) {
+				return receipt.normalized; // Replay the captured refusal, not an absent provider answer.
 			}
 			missingStages.push(receipt.stage);
 			return unavailable;

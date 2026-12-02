@@ -106,9 +106,12 @@ test.each(["normalization questions", "owner request", "context", "boolean meani
 test("live SDK receipts isolate state and order and do not export provider errors containing credentials", async () => {
 	const requests: unknown[] = [];
 	const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-		const body = await request.json() as { questions: Record<string, { type: string }> };
+		const body = await request.json() as { state: { check?: string }; questions: Record<string, { type: string }> };
 		requests.push(body);
 		if (requests.length === 2) return Response.json({ error: `untrusted provider error ${secret}` }, { status: 401 });
+		if (body.state.check === "observed_outcome") {
+			return Response.json({ detail: { error_type: "max_tokens_exceeded", echo: secret } }, { status: 422 });
+		}
 		return Response.json({
 			model: "synthetic-server-v1", model_version: "server-release-1", usage: { input_tokens: 4, output_tokens: 1 },
 			...(requests.length === 4 ? { model: secret } : {}),
@@ -133,6 +136,9 @@ test("live SDK receipts isolate state and order and do not export provider error
 		expect(nearMiss.request.state.ownerMessages).toEqual(wrapped.request.state.ownerMessages);
 		expect(nearMiss.noResponse).toBe("credential_in_response");
 		expect(nearMiss.response).toBeUndefined();
+		const contextLimit = lookup("unplanned-no-verification", "wrapper");
+		expect(contextLimit).toMatchObject({ noResponse: "transport_failed", normalized: { ok: false, kind: "unusable" } });
+		expect(contextLimit.response).toBeUndefined();
 		const forward = lookup("per-output-forward", "wrapper").request;
 		const reverse = lookup("per-output-reversed", "wrapper").request;
 		expect(forward).toEqual(reverse);
@@ -153,6 +159,8 @@ test("live SDK receipts isolate state and order and do not export provider error
 			expect(receipt).toMatchObject({ origin: "sdk", returnedVersion: "server-release-1",
 				replay: { ok: true }, replayDecision: { status: "passed", decision: "yes" } });
 			expect(replay.planned).toEqual(report.planned);
+			expect(replay.replayedOutcomes.find((row: { id: string }) => row.id === "unplanned-no-verification"))
+				.toMatchObject({ matches: true, missingStages: [], remainingStages: [] });
 			expect(replay.normalization.activityReplayDisagreements).toEqual([]);
 			wrapped.response.answers.consult.noul = 0.02;
 			const missing = lookup("planned-clean", "wrapper");

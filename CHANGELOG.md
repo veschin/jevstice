@@ -29,6 +29,8 @@
   provider keys echoed in host replies or command output.
 - Offline consultation replay rejects missing inputs or inputs that disagree with the
   captured provider request.
+- Outcome replay preserves recorded context-limit refusals instead of reporting a
+  missing stage.
 
 ## 2.4.0 - 2026-11-22
 
