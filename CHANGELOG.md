@@ -34,6 +34,8 @@
   missing stage.
 - Workflow comparisons refuse to overwrite existing runs and do not start a provider run
   when the credential lookup exits unsuccessfully.
+- Workflow comparisons reject invalid repeat counts, unsupported time limits, and empty task
+  selections before starting OMP.
 
 ## 2.4.0 - 2026-11-22
 

@@ -133,6 +133,8 @@ Outcome replay now preserves a recorded context-limit refusal and distinguishes 
 a missing answer.
 Comparison launch preserves existing runs and skips the provider when credential lookup
 fails.
+Comparison launch validates the repeat count, time limit and task selection before starting
+OMP.
 
 ## 2.4.0 release
 

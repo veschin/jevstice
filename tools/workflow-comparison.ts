@@ -80,6 +80,9 @@ function argValue(argv: string[], name: string): string | undefined {
 	return value;
 }
 
+const WALL_GRACE_SECONDS = 60;
+const MAX_RUN_SECONDS = Math.floor(0x7fff_ffff / 1_000) - WALL_GRACE_SECONDS;
+
 function parseOptions(argv: string[]): Options {
 	const latestBaselineFile = join(CHECKOUT, "evidence", "workflow-comparison", "LATEST-BASELINE.txt");
 	const baseline = argValue(argv, "--baseline")
@@ -88,6 +91,15 @@ function parseOptions(argv: string[]): Options {
 	const arm = (argValue(argv, "--arm") ?? "both") as Arm | "both";
 	if (!["baseline", "candidate", "both"].includes(arm)) fail(`unknown --arm ${arm}`);
 	const tasks = (argValue(argv, "--tasks") ?? "all").split(",").filter(value => value.length > 0);
+	const maxTime = Number(argValue(argv, "--max-time") ?? DEFAULT_MAX_TIME);
+	const repeats = Number(argValue(argv, "--repeats") ?? DEFAULT_REPEATS);
+	if (summarize === undefined) {
+		if (!Number.isSafeInteger(repeats) || repeats < 1) fail("--repeats must be a positive integer");
+		if (!Number.isInteger(maxTime) || maxTime < 1 || maxTime > MAX_RUN_SECONDS) {
+			fail(`--max-time must be an integer from 1 to ${MAX_RUN_SECONDS} seconds`);
+		}
+		if (tasks.length === 0) fail("--tasks must select at least one task");
+	}
 	return {
 		arm,
 		out: resolve(argValue(argv, "--out") ?? join(CHECKOUT, "evidence", "workflow-comparison", `run-${stamp()}`)),
@@ -95,8 +107,8 @@ function parseOptions(argv: string[]): Options {
 		candidate: resolve(argValue(argv, "--candidate") ?? CHECKOUT),
 		model: argValue(argv, "--model") ?? DEFAULT_MODEL,
 		thinking: argValue(argv, "--thinking") ?? DEFAULT_THINKING,
-		maxTime: Number(argValue(argv, "--max-time") ?? DEFAULT_MAX_TIME),
-		repeats: Number(argValue(argv, "--repeats") ?? DEFAULT_REPEATS),
+		maxTime,
+		repeats,
 		tasks,
 		summarize: summarize === undefined ? undefined : resolve(summarize),
 		verifyArtifacts: argv.includes("--verify-artifacts"),
@@ -527,7 +539,7 @@ interface RunResult {
 
 function failureNotesOf(run: Pick<RunResult, "timedOut" | "maxTimeSeconds" | "exitCode" | "delivered" | "deliverableEvidence" | "providerErrors">): string[] {
 	const notes: string[] = [];
-	if (run.timedOut) notes.push(`killed after ${run.maxTimeSeconds + 60}s wall guard`);
+	if (run.timedOut) notes.push(`killed after ${run.maxTimeSeconds + WALL_GRACE_SECONDS}s wall guard`);
 	if (run.exitCode !== 0) notes.push(`omp exited with code ${run.exitCode}`);
 	if (!run.delivered) notes.push("no agent_end with a non-empty final assistant stop");
 	if (run.deliverableEvidence === "missing-artifacts") notes.push("archived deliverables are missing or contain non-regular entries");
@@ -778,7 +790,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 	const timer = setTimeout(() => {
 		timedOut = true;
 		proc.kill();
-	}, (options.maxTime + 60) * 1_000);
+	}, (options.maxTime + WALL_GRACE_SECONDS) * 1_000);
 	let stdout = "";
 	let stderr = "";
 	let exitCode = 0;

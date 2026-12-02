@@ -77,6 +77,11 @@ starting OMP and that a failed key lookup cannot start the provider run. Code Gu
 typecheck, 27 tool tests, and the OMP 19.4.1 native probe passed. The isolated suite passed
 1,052 tests with 0 failures and 2 pending scenarios (`/tmp/jevstice-2.4.1-run-xyPNGv`).
 
+The comparison CLI rejects invalid repeat counts, unsupported time limits, and empty task
+selections before starting OMP. Code Guard, typecheck, 33 tool tests, and the OMP 19.4.1
+native probe passed. The isolated suite passed 1,058 tests with 0 failures and 2 pending
+scenarios (`/tmp/jevstice-2.4.1-cli-5NY3Zm`).
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending

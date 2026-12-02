@@ -215,6 +215,20 @@ test.each(["root", "nested", "cyclic"])("artifact replay excludes archives with 
 	expect(replay(root).runs.find(run => run.arm === "candidate")).toMatchObject({ deliverableEvidence: "missing-artifacts" });
 }));
 
+test.each([
+	["--repeats", "0"], ["--repeats", "1.5"], ["--repeats", "Infinity"],
+	["--max-time", "NaN"], ["--max-time", "2147424"], ["--tasks", ","],
+])("comparison refuses invalid %s=%s before starting OMP", (flag, value) => replayFixture(root => {
+	writeFileSync(join(root, "omp"), "#!/bin/sh\ntouch \"$TMPDIR/omp-started\"\n", { mode: 0o755 });
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "candidate", "--out", join(root, "output"), flag, value], {
+		env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root }, timeout: 1_000,
+	});
+	expect(run.exitCode).not.toBe(0);
+	expect(run.stderr.toString()).toContain(flag);
+	expect(existsSync(join(root, "omp-started"))).toBe(false);
+}));
+
 test("comparison refuses to overwrite an existing run before resolving credentials", () => replayFixture(root => {
 	const dir = saveRun(root, "candidate", 2);
 	const receipt = join(dir, "result.json");
