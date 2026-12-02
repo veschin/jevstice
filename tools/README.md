@@ -28,6 +28,13 @@ Logs and replay output are under `/tmp/jevstice-2.4.1-klWCEl`.
 These runs used deterministic fixtures. They do not establish a new production judge result
 or full strict-autonomy acceptance.
 
+The archive review reran typecheck, the OMP 19.4.1 native probe, and
+`JEV_TEST_NATIVE_BASELINE=1 bun test` on an isolated candidate: 1,034 passed, 0 failed,
+and 2 remain pending. The 21 tool tests include root, nested, and cyclic symbolic links.
+A fixture exercised a fresh comparison without traversing a cyclic link; replay of the
+unchanged reference archive retained one matched pair and 5/5 requirements in each arm.
+Logs: `/tmp/jevstice-2.4.1-review-nsq4sa`.
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending
@@ -169,7 +176,9 @@ archived code. It retains earlier tool counts if the journal is missing or incom
 Help, rejected attempts, and unverified dispatches are separate from receipt-backed calls.
 Only matched runs with a complete native journal and independently verified, unchanged
 deliverables enter a comparative cohort. `--verify-artifacts` reruns checks and mutation
-controls and binds the verdict to the deliverable bytes. Use it only on trusted archives.
+controls and binds the verdict to the deliverable bytes. Archives with symbolic links or
+other non-regular entries are excluded without running their checks. Use this flag only
+on trusted archives.
 
 The following table is the historical six-case cohort, not the current expanded run.
 

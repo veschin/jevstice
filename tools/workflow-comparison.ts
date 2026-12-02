@@ -237,7 +237,7 @@ function workspacesFiles(workspace: string): string[] {
 		for (const name of readdirSync(dir).sort()) {
 			if (name === "node_modules" || name === ".omp-state" || name.startsWith(".git")) continue;
 			const path = join(dir, name);
-			const stats = statSync(path);
+			const stats = lstatSync(path);
 			if (stats.isDirectory()) walk(path);
 			else files.push(relative(workspace, path));
 		}
@@ -262,11 +262,15 @@ function copyArtifacts(workspace: string, runDir: string): void {
 function artifactDigest(dir: string): string | undefined {
 	if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return undefined;
 	const files: string[] = [];
-	for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
-		if (entry.isDirectory()) continue;
-		if (!entry.isFile()) return undefined;
-		files.push(join(entry.parentPath, entry.name));
-	}
+	const collectFiles = (path: string): boolean => {
+		for (const entry of readdirSync(path, { withFileTypes: true })) {
+			const child = join(path, entry.name);
+			if (entry.isFile()) files.push(child);
+			else if (!entry.isDirectory() || !collectFiles(child)) return false;
+		}
+		return true;
+	};
+	if (!collectFiles(dir)) return undefined;
 	const digest = createHash("sha256");
 	for (const file of files.sort()) digest.update(JSON.stringify([relative(dir, file), sha256(readFileSync(file))]));
 	return digest.digest("hex");
@@ -782,18 +786,17 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 	rmSync(artifacts, { recursive: true, force: true });
 	copyArtifacts(workspace, runDir);
 	const archivedDigest = artifactDigest(artifacts);
-	const requirements = await verifyArchivedArtifacts(task, artifacts);
-	const testRun = task.id === "slug" && existsSync(join(workspace, "tests", "slug.test.ts"))
-		? runBunTest(workspace, "tests/slug.test.ts")
-		: task.id === "ranges" && existsSync(join(workspace, "tests", "ranges.test.ts"))
-			? runBunTest(workspace, "tests/ranges.test.ts")
-			: undefined;
+	const requirements = archivedDigest === undefined ? [] : await verifyArchivedArtifacts(task, artifacts);
+	const testFile = task.id === "slug" || task.id === "ranges" ? `tests/${task.id}.test.ts` : undefined;
+	const testRun = archivedDigest !== undefined && testFile !== undefined && existsSync(join(workspace, testFile))
+		? runBunTest(workspace, testFile) : undefined;
 	const workspaceFiles = workspacesFiles(workspace);
 
 	const failureNotes: string[] = [];
 	if (timedOut) failureNotes.push(`killed after ${options.maxTime + 60}s wall guard`);
 	if (exitCode !== 0) failureNotes.push(`omp exited with code ${exitCode}`);
 	if (!delivery.delivered) failureNotes.push("no agent_end with a non-empty final assistant stop");
+	if (archivedDigest === undefined) failureNotes.push("archived deliverables are missing or contain non-regular entries");
 	const providerErrors = Array.isArray(delivery.detail["providerErrors"]) ? delivery.detail["providerErrors"] as string[] : [];
 	if (providerErrors.length > 0) failureNotes.push(`${providerErrors.length} provider error event(s)`);
 
@@ -821,7 +824,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		observedModels: observedModels(events),
 		toolReplay: completeJournal(parsed, events.length) ? "verified" : "partial",
 		artifactDigest: archivedDigest,
-		deliverableEvidence: "verified",
+		deliverableEvidence: archivedDigest === undefined ? "missing-artifacts" : "verified",
 		verifierVersion: VERIFIER_VERSION,
 		delivered: delivery.delivered,
 		delivery: delivery.detail,
@@ -997,26 +1000,22 @@ async function loadResults(root: string, verifyArtifacts = false): Promise<RunRe
 		result.promptDigest = existsSync(prompt) ? sha256(readFileSync(prompt)) : undefined;
 		const artifacts = join(runDir, "artifacts");
 		const archivedDigest = artifactDigest(artifacts);
-		result.deliverableEvidence = task !== undefined && result.verifierVersion === VERIFIER_VERSION &&
-			archivedDigest !== undefined && result.artifactDigest === archivedDigest &&
-			task.requirements.every((req, i) => result.requirements[i]?.id === req.id &&
-				result.requirements[i]?.text === req.text && typeof result.requirements[i]?.pass === "boolean") &&
-			result.requirements.length === task.requirements.length ? "verified" : "legacy";
+		if (archivedDigest === undefined || task === undefined) {
+			result.deliverableEvidence = "missing-artifacts";
+		} else if (verifyArtifacts) {
+			result.requirements = await verifyArchivedArtifacts(task, artifacts);
+			result.deliverableEvidence = "verified";
+			result.artifactDigest = archivedDigest;
+			result.verifierVersion = VERIFIER_VERSION;
+		} else {
+			result.deliverableEvidence = result.verifierVersion === VERIFIER_VERSION && result.artifactDigest === archivedDigest &&
+				task.requirements.every((req, i) => result.requirements[i]?.id === req.id &&
+					result.requirements[i]?.text === req.text && typeof result.requirements[i]?.pass === "boolean") &&
+				result.requirements.length === task.requirements.length ? "verified" : "legacy";
+		}
 		if (result.deliverableEvidence === "verified") {
 			result.requirementsMet = result.requirements.filter(item => item.pass).length;
 			result.requirementsTotal = result.requirements.length;
-		}
-		if (verifyArtifacts) {
-			if (task === undefined || !existsSync(artifacts) || !statSync(artifacts).isDirectory()) {
-				result.deliverableEvidence = "missing-artifacts";
-			} else {
-				result.requirements = await verifyArchivedArtifacts(task, artifacts);
-				result.requirementsMet = result.requirements.filter(item => item.pass).length;
-				result.requirementsTotal = result.requirements.length;
-				result.deliverableEvidence = "verified";
-				result.artifactDigest = archivedDigest;
-				result.verifierVersion = VERIFIER_VERSION;
-			}
 		}
 		results.push(result);
 	}

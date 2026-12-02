@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -156,6 +156,25 @@ test("cached deliverable verdicts are excluded when archived artifacts change", 
 	mkdirSync(join(paths[1]!, "artifacts", "src"));
 	writeFileSync(join(paths[1]!, "artifacts", "src", "slug.ts"), 'export function slugify() { return ""; }');
 	expect(replay(root).comparison).toBeUndefined();
+}));
+
+test.each(["root", "nested", "cyclic"])("artifact replay excludes archives with a %s symbolic link", mode => replayFixture(root => {
+	const baseline = saveRun(root, "baseline", 1);
+	const candidate = saveRun(root, "candidate", 1);
+	const artifacts = join(candidate, "artifacts");
+	const trusted = join(baseline, "artifacts");
+	mkdirSync(trusted);
+	saveJournal(baseline);
+	saveJournal(candidate);
+	if (mode === "root") symlinkSync(trusted, artifacts);
+	else {
+		mkdirSync(artifacts);
+		symlinkSync(mode === "cyclic" ? "." : trusted, join(artifacts, "src"));
+	}
+	const summary = replay(root, "--verify-artifacts");
+	expect(summary.comparison).toBeUndefined();
+	expect(summary.excludedRuns["candidate-slug-r1"]).toContain("deliverable");
+	expect(replay(root).runs.find(run => run.arm === "candidate")).toMatchObject({ deliverableEvidence: "missing-artifacts" });
 }));
 
 test("only matched independently checked artifacts contribute to comparison, and green placeholder tests fail verification", () => replayFixture(root => {

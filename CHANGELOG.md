@@ -20,6 +20,8 @@
   no longer count as service outages.
 - Changing diagnostic modes preserves tracking of pending mutations without reusing their
   results. Work and completion do not wait for Jev.
+- Workflow comparisons exclude archives with symbolic links instead of treating them as
+  independently verified deliverables.
 
 ## 2.4.0 - 2026-11-22
 

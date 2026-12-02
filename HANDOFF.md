@@ -119,6 +119,8 @@ and a successful write without a key.
 The 2.4.1 release candidate was verified from the selected commit diff, without local demos
 or unrelated worktree changes. See [the release checks](tools/README.md#241-verification)
 for the commands, evidence, and limits.
+The repeat review excluded symbolic links from workflow-comparison verification and reran
+the release checks on the isolated candidate.
 
 ## 2.4.0 release
 
