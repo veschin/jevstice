@@ -46,6 +46,11 @@ an unrelated read, and recovery after a fresh read. Code Guard, typecheck, 120 f
 tests, and the OMP 19.4.1 native probe passed. The isolated suite passed 1,039 tests
 with 0 failures and 2 pending scenarios (`/tmp/jevstice-2.4.1-sources-mMq3GX`).
 
+The Bash source regressions cover ordinary completion, background completion, and delayed
+launch receipts across owner requests, with a matching-scope control. Code Guard,
+typecheck, 124 focused tests, and the OMP 19.4.1 native probe passed. The isolated suite
+passed 1,043 tests with 0 failures and 2 pending scenarios (`/tmp/jevstice-2.4.1-scope-whwiBQ`).
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending

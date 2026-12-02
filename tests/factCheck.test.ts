@@ -126,6 +126,40 @@ test.each(["empty read", "failed read", "32 newer sources", "unrelated read"])("
 	expect((await verify())["claims"]).toMatchObject([{ verdict: "supported" }]);
 });
 
+test.each(["foreground", "background", "late launch", "same scope"])("fact-check retains Bash source ownership across %s receipts", async mode => {
+	const judge = answeringJudge({
+		coverage: question => question.mode === "choice" ? { label: "complete" } : { probability: 0.95 },
+		item_1: { probability: 0.95 }, owner_update: { label: "replace" }, owner_requirement_1: { probability: 0.95 },
+		objective: { label: "answered" },
+		fact_0: { label: "supported" }, relevance_0: { label: "relevant" }, section_0: { label: "relevant" },
+	});
+	const { pi, ctx } = await start(request, judge.judge);
+	const registered = await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx);
+	expect(toolDetails(registered)["approved"]).toBe(true);
+	const command = `cat ${source}`;
+	const id = "old-source";
+	const old = { ...asRecord(toolResultEvent("bash", { command }, excerpt)), toolCallId: id };
+	const launched = { ...old, details: { async: { jobId: id, state: "running", type: "bash" } } };
+	await pi.emit("tool_call", { ...old, type: "tool_call" }, ctx);
+	if (mode === "background" || mode === "same scope") await pi.emit("tool_result", launched, ctx);
+	if (mode !== "same scope") {
+		await pi.emit("before_agent_start", { reason: "prompt", prompt: "Research a separate greenhouse trial." }, ctx);
+	}
+	if (mode === "foreground") await pi.emit("tool_result", old, ctx);
+	else {
+		if (mode === "late launch") await pi.emit("tool_result", launched, ctx);
+		await pi.emit("context", { messages: [{
+			role: "custom", customType: "async-result", timestamp: Date.now() + 100,
+			details: { jobs: [{ jobId: id, type: "bash", status: "completed", resultText: excerpt }] },
+		}] }, ctx);
+	}
+	const claim = { ...params.claims[0], evidence: [{ source: command, quote: excerpt }] };
+	const verify = () => pi.callTool("jev_fact_check", { artifact: claim.quote, claims: [claim] }, ctx).then(toolDetails);
+	expect((await verify())["claims"]).toMatchObject([{ verdict: mode === "same scope" ? "supported" : "unverified_excerpt" }]);
+	await pi.emit("tool_result", toolResultEvent("bash", { command }, excerpt), ctx);
+	expect((await verify())["claims"]).toMatchObject([{ verdict: "supported" }]);
+});
+
 test.each(["failed batch", "path list", "write after trailing raw selector"])("fact-check invalidates only local source aliases affected by %s", async mode => {
 	const judge = answeringJudge({
 		coverage: { label: "complete" }, objective: { label: "answered" },

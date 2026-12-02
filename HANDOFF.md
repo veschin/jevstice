@@ -123,6 +123,7 @@ The repeat review excludes symbolic links and special files from workflow compar
 without losing the run journal. Release checks passed on the isolated candidate.
 The continuation review also verified citation invalidation and the source limit
 across registered owner follow-ups.
+Late Bash receipts no longer provide fact-check citations for a different request.
 
 ## 2.4.0 release
 

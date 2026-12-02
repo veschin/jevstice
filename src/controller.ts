@@ -113,7 +113,8 @@ interface ExecutionStart {
 	codeVersion: number;
 	bashCommand?: string;
 	superseded?: true;
-	read?: { locator: string; path?: string; scope?: EvidenceScope; superseded?: true };
+	scope?: EvidenceScope;
+	read?: { locator: string; path?: string; superseded?: true };
 }
 
 interface PendingEffect extends ExecutionStart {
@@ -981,16 +982,16 @@ export function createJevController(deps: ControllerDeps): JevController {
 						const locator = record?.["toolName"] === "read" ? readLocatorOf(record["input"]) : undefined;
 						const scope = owner === undefined ? undefined : researchTurns.get(owner)?.scope;
 						const read = typeof locator !== "string" ? undefined :
-							{ locator, scope, path: isPublicLocator(locator) ? undefined : localSourcePath(locator) };
+							{ locator, path: isPublicLocator(locator) ? undefined : localSourcePath(locator) };
 						if (read !== undefined && scope !== undefined) {
 							for (const start of starts.values()) {
-								if (start.read?.scope === scope && start.read.locator === locator) start.read.superseded = true;
+								if (start.scope === scope && start.read?.locator === locator) start.read.superseded = true;
 							}
 						}
 						const command = record["toolName"] === "bash" ? asRecord(record["input"])?.["command"] : undefined;
 						const bashCommand = typeof command === "string" ? command : undefined;
 						if (owner !== undefined && bashCommand !== undefined) supersedeBashEvidence(session, owner, bashCommand);
-						starts.set(id, { owner, task: owner === undefined ? undefined : executionTaskOf(owner), bashCommand,
+						starts.set(id, { owner, task: owner === undefined ? undefined : executionTaskOf(owner), bashCommand, scope,
 							codeVersion: owner === undefined ? 0 : codeVersionOf(owner), startedAt: Date.now(), read });
 						executionStarts.set(session, starts);
 					}
@@ -1104,7 +1105,9 @@ export function createJevController(deps: ControllerDeps): JevController {
 					}
 					// Observe the workspace effect without attributing another task's output to this one.
 					if (!fresh || effect.superseded) continue;
-					if (effect.tool === "bash") observeSource(state, "bash", asRecord(effect.input)?.["command"], succeeded ? observed : "");
+					if (effect.tool === "bash" && effect.scope === researchTurns.get(state)?.scope) {
+						observeSource(state, "bash", asRecord(effect.input)?.["command"], succeeded ? observed : "");
+					}
 					saveObservation(state, effect.tool, effect.input, output, succeeded, effect.consequential);
 				}
 			};
@@ -1200,7 +1203,9 @@ export function createJevController(deps: ControllerDeps): JevController {
 				}
 				const state = stateFor(ctx);
 				const sourceRead = started?.read;
-				if (sourceRead !== undefined && (sourceRead.superseded || sourceRead.scope !== researchTurns.get(state)?.scope)) return;
+				const activeResearch = researchTurns.get(state);
+				const scope = started === undefined ? activeResearch?.scope : started.scope;
+				if (sourceRead !== undefined && (sourceRead.superseded || scope !== activeResearch?.scope)) return;
 				const belongsToTask = () => started === undefined || started.task === executionTaskOf(state);
 				const sameTask = belongsToTask();
 				const observed = sameTask ? excerptOf(record?.["content"]) : "Tool effect from an earlier request";
@@ -1218,7 +1223,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 					}
 					if (deps.autonomy === undefined && fresh) {
 						let content: unknown = record?.["content"];
-						const research = researchTurns.get(state);
+						const research = scope === activeResearch?.scope ? activeResearch : undefined;
 						if (research !== undefined && isResearchTool(tool, input)) research.required = true;
 						const args = asRecord(input);
 						const locator = tool === "read" ? readLocatorOf(input)
@@ -1272,7 +1277,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 						}
 						rememberBackground(session, jobId, {
 							tool, input, startedAt: started?.startedAt ?? Date.now(), owner: state, task: started === undefined ? executionTaskOf(state) : started.task, consequential,
-							codeVersion: started?.codeVersion ?? codeVersionOf(state), bashCommand, superseded: started?.superseded,
+							codeVersion: started?.codeVersion ?? codeVersionOf(state), bashCommand, scope, superseded: started?.superseded,
 						});
 					}
 					if (consequential) recordDiagnostic(state, { ok: true, text: "Background effect is not yet checked.", details: { skipped: true } }, true);
