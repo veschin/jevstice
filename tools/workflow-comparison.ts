@@ -525,6 +525,16 @@ interface RunResult {
 	evidenceDir: string;
 }
 
+function failureNotesOf(run: Pick<RunResult, "timedOut" | "maxTimeSeconds" | "exitCode" | "delivered" | "deliverableEvidence" | "providerErrors">): string[] {
+	const notes: string[] = [];
+	if (run.timedOut) notes.push(`killed after ${run.maxTimeSeconds + 60}s wall guard`);
+	if (run.exitCode !== 0) notes.push(`omp exited with code ${run.exitCode}`);
+	if (!run.delivered) notes.push("no agent_end with a non-empty final assistant stop");
+	if (run.deliverableEvidence === "missing-artifacts") notes.push("archived deliverables are missing or contain non-regular entries");
+	if (run.providerErrors.length > 0) notes.push(`${run.providerErrors.length} provider error event(s)`);
+	return notes;
+}
+
 function resolveToken(): string | undefined {
 	const probe = Bun.spawnSync({ cmd: ["omp", "token", "deepseek"], env: process.env });
 	const token = decoded(probe.stdout).trim();
@@ -793,13 +803,14 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		? runBunTest(workspace, testFile) : undefined;
 	const workspaceFiles = workspacesFiles(workspace);
 
-	const failureNotes: string[] = [];
-	if (timedOut) failureNotes.push(`killed after ${options.maxTime + 60}s wall guard`);
-	if (exitCode !== 0) failureNotes.push(`omp exited with code ${exitCode}`);
-	if (!delivery.delivered) failureNotes.push("no agent_end with a non-empty final assistant stop");
-	if (archivedDigest === undefined) failureNotes.push("archived deliverables are missing or contain non-regular entries");
-	const providerErrors = delivery.detail.providerErrors;
-	if (providerErrors.length > 0) failureNotes.push(`${providerErrors.length} provider error event(s)`);
+	const observations = {
+		timedOut,
+		maxTimeSeconds: options.maxTime,
+		exitCode,
+		delivered: delivery.delivered,
+		deliverableEvidence: archivedDigest === undefined ? "missing-artifacts" : "verified",
+		providerErrors: delivery.detail.providerErrors,
+	} satisfies Parameters<typeof failureNotesOf>[0];
 
 	writeFileSync(join(runDir, "events.ndjson"), journal, "utf8");
 	writeFileSync(join(runDir, "stderr.txt"), redacted(stderr, token), "utf8");
@@ -813,25 +824,20 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		repeat,
 		model: options.model,
 		thinking: options.thinking,
-		maxTimeSeconds: options.maxTime,
 		extension: extension.path,
 		extensionFingerprint: extension.digest,
 		workspace,
-		exitCode,
-		timedOut,
 		elapsedMs,
 		eventCount: events.length,
 		eventDigest: sha256(journal),
 		observedModels: observedModels(events),
 		toolReplay: completeJournal(parsed, events.length) ? "verified" : "partial",
 		artifactDigest: archivedDigest,
-		deliverableEvidence: archivedDigest === undefined ? "missing-artifacts" : "verified",
 		verifierVersion: VERIFIER_VERSION,
-		delivered: delivery.delivered,
 		delivery: delivery.detail,
 		toolCalls,
-		providerErrors,
-		failureNotes,
+		...observations,
+		failureNotes: failureNotesOf(observations),
 		requirements,
 		requirementsMet: requirements.filter(item => item.pass).length,
 		requirementsTotal: requirements.length,
@@ -1018,6 +1024,7 @@ async function loadResults(root: string, verifyArtifacts = false): Promise<RunRe
 					result.requirements[i]?.text === req.text && typeof result.requirements[i]?.pass === "boolean") &&
 				result.requirements.length === task.requirements.length ? "verified" : "legacy";
 		}
+		if (result.toolReplay === "verified") result.failureNotes = failureNotesOf(result);
 		if (result.deliverableEvidence === "verified") {
 			result.requirementsMet = result.requirements.filter(item => item.pass).length;
 			result.requirementsTotal = result.requirements.length;

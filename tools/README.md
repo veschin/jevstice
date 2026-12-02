@@ -67,6 +67,11 @@ and still flags an absent answer with no recorded refusal. Code Guard, typecheck
 23 focused tests, and the OMP 19.4.1 native probe passed. The isolated suite passed 1,050
 tests with 0 failures and 2 pending scenarios (`/tmp/jevstice-2.4.1-refusal-kv3uNV`).
 
+The comparison regression checks that reasons and aggregate counts agree with the
+replayed delivery and provider errors. Code Guard, typecheck, 25 tool tests, the OMP
+19.4.1 native probe, and replay of one archived comparison pair passed. The isolated suite
+passed 1,050 tests with 0 failures and 2 pending scenarios (`/tmp/jevstice-2.4.1-notes-Mp7YF3`).
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending

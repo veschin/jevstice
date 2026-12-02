@@ -124,8 +124,9 @@ without losing the run journal. Release checks passed on the isolated candidate.
 The continuation review also verified citation invalidation and the source limit
 across registered owner follow-ups.
 Late Bash receipts no longer provide fact-check citations for a different request.
-Comparison replay now derives delivery from complete journals. New run receipts redact
-echoed provider credentials; the regression uses a synthetic credential.
+Comparison replay now derives delivery and failure notes from complete journals and
+archived run data. New run receipts redact echoed provider credentials; the regression
+uses a synthetic credential.
 Consultation replay checks the reconstructed input against the captured provider request
 before interpreting its response.
 Outcome replay now preserves a recorded context-limit refusal and distinguishes it from

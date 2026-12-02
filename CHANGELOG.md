@@ -25,8 +25,9 @@
   results. Work and completion do not wait for Jev.
 - Workflow comparisons exclude symbolic links and special files before copying deliverables.
   An invalid deliverable no longer interrupts the report for the run.
-- Comparison reports derive delivery from the complete native journal. New receipts redact
-  provider keys echoed in host replies or command output.
+- Comparison reports derive delivery and failure notes from the complete native journal
+  and archived run data. New receipts redact provider keys echoed in host replies or
+  command output.
 - Offline consultation replay rejects missing inputs or inputs that disagree with the
   captured provider request.
 - Outcome replay preserves recorded context-limit refusals instead of reporting a

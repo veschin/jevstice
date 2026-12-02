@@ -144,13 +144,21 @@ test("offline replay does not replace saved telemetry with a nonterminal journal
 	expect(replay(root).runs[0]).toMatchObject({ toolReplay: "partial", toolCalls: { diagnosticCalls: 17 } });
 }));
 
-test("replay derives delivery from a complete journal instead of cached run flags", () => replayFixture(root => {
-	const baseline = saveRun(root, "baseline", 1, { delivered: false });
-	const candidate = saveRun(root, "candidate", 1, { delivered: true });
+test("replay derives delivery and failure notes from a complete journal instead of cached run flags", () => replayFixture(root => {
+	const baseline = saveRun(root, "baseline", 1, {
+		delivered: false, providerErrors: ["old error"],
+		failureNotes: ["no agent_end with a non-empty final assistant stop", "1 provider error event(s)"], eventCount: 3,
+	});
+	const candidate = saveRun(root, "candidate", 1, {
+		delivered: true, failureNotes: [], timedOut: true, exitCode: 1, eventCount: 3,
+	});
 	for (const dir of [baseline, candidate]) {
 		mkdirSync(join(dir, "artifacts"));
 		writeFileSync(join(dir, "events.ndjson"), [
 			JSON.stringify({ type: "session" }),
+			JSON.stringify(dir === baseline ? { type: "turn_end" } : {
+				type: "turn_end", message: { role: "assistant", stopReason: "error", errorMessage: "Provider unavailable" },
+			}),
 			JSON.stringify({ type: "agent_end", isTerminal: true, messages: [{
 				role: "assistant", provider: "test", model: "model", stopReason: "stop",
 				content: [{ type: "text", text: dir === baseline ? "Final response." : "   " }],
@@ -159,10 +167,19 @@ test("replay derives delivery from a complete journal instead of cached run flag
 	}
 	const summary = replay(root, "--verify-artifacts");
 	expect(summary.runs).toMatchObject([
-		{ arm: "baseline", toolReplay: "verified", delivered: true },
-		{ arm: "candidate", toolReplay: "verified", delivered: false },
+		{ arm: "baseline", toolReplay: "verified", delivered: true, providerErrors: [], failureNotes: [] },
+		{
+			arm: "candidate", toolReplay: "verified", delivered: false, providerErrors: ["Provider unavailable"],
+			failureNotes: [
+				"killed after 90s wall guard", "omp exited with code 1",
+				"no agent_end with a non-empty final assistant stop", "1 provider error event(s)",
+			],
+		},
 	]);
 	expect(summary.comparison).toMatchObject({ pairs: 1, deliveredDelta: -1 });
+	expect(summary.byArm).toMatchObject({
+		baseline: { delivered: 1, failureNotes: 0 }, candidate: { delivered: 0, failureNotes: 4 },
+	});
 }));
 
 test("cached deliverable verdicts are excluded when archived artifacts change", () => replayFixture(root => {
