@@ -121,6 +121,8 @@ or unrelated worktree changes. See [the release checks](tools/README.md#241-veri
 for the commands, evidence, and limits.
 The repeat review excludes symbolic links and special files from workflow comparisons
 without losing the run journal. Release checks passed on the isolated candidate.
+The continuation review also verified citation invalidation and the source limit
+across registered owner follow-ups.
 
 ## 2.4.0 release
 

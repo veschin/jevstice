@@ -96,6 +96,36 @@ test("fact-check sources survive a continuation, not an unrelated objective", as
 	expect((await verify())["claims"]).toMatchObject([{ verdict: "unverified_excerpt" }]);
 });
 
+test.each(["empty read", "failed read", "32 newer sources", "unrelated read"])("a registered continuation keeps only current evidence after %s", async mode => {
+	const judge = answeringJudge({
+		coverage: question => question.mode === "choice" ? { label: "complete" } : { probability: 0.95 },
+		item_1: { probability: 0.95 }, owner_update: { label: "continue" }, owner_requirement_1: { probability: 0.95 },
+		objective: { label: "answered" },
+		fact_0: { label: "supported" }, relevance_0: { label: "relevant" }, section_0: { label: "relevant" },
+	});
+	const { pi, ctx } = await start(request, judge.judge);
+	const registered = await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx);
+	expect(toolDetails(registered)["approved"]).toBe(true);
+	const draft = params.claims[0]!;
+	const verify = () => pi.callTool("jev_fact_check", { artifact: draft.quote, claims: [draft] }, ctx).then(toolDetails);
+	await pi.emit("tool_result", toolResultEvent("read", { path: source }, excerpt), ctx);
+	expect((await verify())["claims"]).toMatchObject([{ verdict: "supported" }]);
+	await pi.emit("before_agent_start", { reason: "prompt", prompt: "Continue the same fact-check." }, ctx);
+	if (mode.endsWith("read")) {
+		const failed = mode === "failed read";
+		const unrelated = mode === "unrelated read";
+		await pi.emit("tool_result", toolResultEvent("read", { path: unrelated ? "trial/roof.txt" : source },
+			failed ? "File no longer exists" : unrelated ? "Roof is green" : "", failed), ctx);
+	} else {
+		for (const i of Array(32).keys()) {
+			await pi.emit("tool_result", toolResultEvent("read", { path: `trial/source-${i}.txt` }, `New reading ${i}`), ctx);
+		}
+	}
+	expect((await verify())["claims"]).toMatchObject([{ verdict: mode === "unrelated read" ? "supported" : "unverified_excerpt" }]);
+	await pi.emit("tool_result", toolResultEvent("read", { path: source }, excerpt), ctx);
+	expect((await verify())["claims"]).toMatchObject([{ verdict: "supported" }]);
+});
+
 test.each(["failed batch", "path list", "write after trailing raw selector"])("fact-check invalidates only local source aliases affected by %s", async mode => {
 	const judge = answeringJudge({
 		coverage: { label: "complete" }, objective: { label: "answered" },

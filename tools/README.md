@@ -41,6 +41,11 @@ Typecheck, Code Guard, 22 tool tests, and the OMP 19.4.1 native probe passed.
 `JEV_TEST_NATIVE_BASELINE=1 bun test`: 1,035 passed, 0 failed, and 2 remain pending.
 Logs: `/tmp/jevstice-2.4.1-archive-yqAN0T`.
 
+The continuation regressions cover empty and failed reads, eviction at the 32-source limit,
+an unrelated read, and recovery after a fresh read. Code Guard, typecheck, 120 focused
+tests, and the OMP 19.4.1 native probe passed. The isolated suite passed 1,039 tests
+with 0 failures and 2 pending scenarios (`/tmp/jevstice-2.4.1-sources-mMq3GX`).
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending

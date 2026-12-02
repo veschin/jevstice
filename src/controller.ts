@@ -22,7 +22,7 @@ import type { ContextArchive, ContextSource } from "./context.js";
 import { createDiagnosticResults, type DiagnosticBinding, type DiagnosticResults, type EvidenceScope } from "./diagnosticResults.js";
 import { createToolCatalog, toolInstructions } from "./guidance.js";
 import { readLocalArtifact } from "./artifact.js";
-import { factCheck, FACT_CHECK_GUIDANCE, isResearchTool, requestsFactCheck } from "./factCheck.js";
+import { factCheck, FACT_CHECK_GUIDANCE, isResearchTool, requestsFactCheck, type FactSource } from "./factCheck.js";
 import { isConsequentialMutation, isPublishingCommand, type GateVerdict } from "./gates.js";
 import { issueWork, type IssueWorkflow } from "./issueWork.js";
 import type { Judge } from "./judge.js";
@@ -364,17 +364,28 @@ export function createJevController(deps: ControllerDeps): JevController {
 		diagnosticResults.set(state, created);
 		return created;
 	};
-	const observeSource = (state: JevState, tool: string, locator: unknown, text: string, complete = true): void => {
-		const sources = researchTurns.get(state)?.scope.sources;
-		if (sources === undefined || typeof locator !== "string" || locator.length > 4096) return;
+	const rememberSource = ({ sources }: EvidenceScope, locator: string, evidence: FactSource): void => {
 		sources.delete(locator);
-		if (!text.trim()) return;
+		sources.set(locator, evidence);
+		if (sources.size > 32) sources.delete(sources.keys().next().value!);
+	};
+	const forgetSource = (turn: ResearchTurn | undefined, locator: string): void => {
+		turn?.scope.sources.delete(locator);
+		turn?.previous?.sources.delete(locator);
+	};
+	const observeSource = (state: JevState, tool: string, locator: unknown, text: string, complete = true): void => {
+		const turn = researchTurns.get(state);
+		if (turn === undefined || typeof locator !== "string" || locator.length > 4096) return;
+		if (!text.trim()) {
+			forgetSource(turn, locator);
+			return;
+		}
+		turn.previous?.sources.delete(locator);
 		const kind = tool === "bash" ? "observed execution" : isPublicLocator(locator) ? "public document" : "local material";
 		const raw = locator.endsWith(":raw") && !/:-?\d[\d,:+-]*$/u.test(locator.slice(0, -4));
 		const limit = raw ? 256_000 : 64_000;
 		const whole = complete && text.length <= limit && (tool === "bash" || raw);
-		sources.set(locator, { kind, text: text.slice(0, limit), whole });
-		if (sources.size > 32) sources.delete(sources.keys().next().value!);
+		rememberSource(turn.scope, locator, { kind, text: text.slice(0, limit), whole });
 	};
 	const invalidateFileEvidence = (session: string, state: JevState, written: ReadonlySet<string> | undefined): void => {
 		for (const start of executionStarts.get(session)?.values() ?? []) {
@@ -712,7 +723,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 									const turn = researchTurns.get(state);
 									const classification = update.details?.["classification"];
 									if (turn !== undefined && classification === "continue" && turn.previous !== undefined) {
-										for (const [locator, source] of turn.scope.sources) turn.previous.sources.set(locator, source);
+										for (const [locator, source] of turn.scope.sources) rememberSource(turn.previous, locator, source);
 										turn.scope = turn.previous;
 										delete turn.previous;
 									}
@@ -1228,7 +1239,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 									const codeVersion = observations.codeVersion;
 									pending.set(locator, receipt);
 									observations.execution.delete(`bash:${locator}`);
-									research?.scope.sources.delete(locator);
+									forgetSource(research, locator);
 									observations.version += 1;
 									spill = await readSessionArtifact(ctx, `${ids.values().next().value!}.log`, 64_000);
 									if (pending.get(locator) !== receipt) return;

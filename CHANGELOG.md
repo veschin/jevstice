@@ -10,6 +10,7 @@
   An older Bash run cannot replace a newer result for the same command.
 - File edits invalidate the affected code observations and citations, including through
   relative aliases and raw line selectors. Empty or failed reads retire the earlier citation.
+  Owner follow-ups preserve that invalidation and keep only the latest 32 sources.
 - `/jev-status` and `jev_context` distinguish pending, current, and historical outcomes.
   Concurrent manual and automatic checks share one result ID for the same evidence.
 - Outcome acceptance can use code alone if the judge marks execution unnecessary.
