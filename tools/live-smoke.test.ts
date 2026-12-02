@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -213,6 +213,41 @@ test.each(["root", "nested", "cyclic"])("artifact replay excludes archives with 
 	expect(summary.comparison).toBeUndefined();
 	expect(summary.excludedRuns["candidate-slug-r1"]).toContain("deliverable");
 	expect(replay(root).runs.find(run => run.arm === "candidate")).toMatchObject({ deliverableEvidence: "missing-artifacts" });
+}));
+
+test("comparison refuses to overwrite an existing run before resolving credentials", () => replayFixture(root => {
+	const dir = saveRun(root, "candidate", 2);
+	const receipt = join(dir, "result.json");
+	const before = readFileSync(receipt, "utf8");
+	writeFileSync(join(root, "omp"), "#!/bin/sh\ntouch \"$TMPDIR/omp-started\"\nprintf '%s\\n' fixture-token\n", { mode: 0o755 });
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "candidate", "--repeats", "2", "--tasks", "slug", "--out", root], {
+		env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root },
+	});
+	expect(run.exitCode).not.toBe(0);
+	expect(run.stderr.toString()).toContain("candidate-slug-r2");
+	expect(readFileSync(receipt, "utf8")).toBe(before);
+	expect(existsSync(join(root, "omp-started"))).toBe(false);
+}));
+
+test("comparison does not launch a provider run when token lookup fails with stdout", () => replayFixture(root => {
+	writeFileSync(join(root, "omp"), `#!/bin/sh
+if [ "$1" = token ]; then
+	printf '%s\\n' 'credential lookup failed'
+	exit 1
+fi
+touch "$TMPDIR/provider-started"
+`, { mode: 0o755 });
+	const out = join(root, "output");
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "candidate", "--repeats", "1", "--tasks", "slug", "--out", out], {
+		env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root },
+	});
+	expect(run.exitCode, run.stderr.toString()).toBe(0);
+	expect(existsSync(join(root, "provider-started"))).toBe(false);
+	expect(JSON.parse(readFileSync(join(out, "summary.json"), "utf8"))).toMatchObject({
+		notRun: "No provider key; no native omp run was attempted.", runs: [],
+	});
 }));
 
 test.skipIf(!Bun.which("mkfifo"))("a fresh comparison preserves observations when a deliverable is a FIFO", () => replayFixture(root => {

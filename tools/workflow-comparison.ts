@@ -537,6 +537,7 @@ function failureNotesOf(run: Pick<RunResult, "timedOut" | "maxTimeSeconds" | "ex
 
 function resolveToken(): string | undefined {
 	const probe = Bun.spawnSync({ cmd: ["omp", "token", "deepseek"], env: process.env });
+	if (probe.exitCode !== 0) return undefined;
 	const token = decoded(probe.stdout).trim();
 	return token.length > 0 ? token : undefined;
 }
@@ -727,14 +728,16 @@ function writeJson(path: string, value: unknown, secret?: string): void {
 	writeFileSync(path, `${JSON.stringify(value, replacer, 2)}\n`, "utf8");
 }
 
+const runIdOf = (arm: Arm, task: TaskSpec, repeat: number): string => `${arm}-${task.id}-r${repeat}`;
+
 async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { path: string; digest: string }, options: Options, token: string | undefined, outRoot: string): Promise<RunResult> {
-	const runId = `${arm}-${task.id}-r${repeat}`;
+	const runId = runIdOf(arm, task, repeat);
 	const runDir = join(outRoot, "runs", runId);
 	const workspace = join(tmpdir(), `jev-wc-${runId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 	const agentDir = join(runDir, "agent");
+	mkdirSync(runDir);
 	mkdirSync(workspace, { recursive: true });
 	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(runDir, { recursive: true });
 
 	const args = [
 		"omp",
@@ -795,7 +798,6 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 	const delivery = detectDelivery(events);
 	const toolCalls = summarizeToolCalls(events);
 	const artifacts = join(runDir, "artifacts");
-	rmSync(artifacts, { recursive: true, force: true });
 	const archivedDigest = copyArtifacts(workspace, runDir) ? artifactDigest(artifacts) : undefined;
 	const requirements = archivedDigest === undefined ? [] : await verifyArchivedArtifacts(task, artifacts);
 	const testFile = task.id === "slug" || task.id === "ranges" ? `tests/${task.id}.test.ts` : undefined;
@@ -1059,9 +1061,20 @@ async function main(): Promise<void> {
 	const extensions: Record<string, { path: string; digest: string }> = {};
 	if (baselineExtension !== undefined) extensions["baseline"] = baselineExtension;
 	if (candidateExtension !== undefined) extensions["candidate"] = candidateExtension;
-	const token = resolveToken();
 	const tasks = selectedTasks(options.tasks);
-	mkdirSync(join(options.out, "runs"), { recursive: true });
+	const runsDir = join(options.out, "runs");
+	const occupied = new Set(existsSync(runsDir) ? readdirSync(runsDir) : []);
+	for (const task of tasks) {
+		for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
+			for (const arm of arms) {
+				const id = runIdOf(arm, task, repeat);
+				if (occupied.has(id)) fail(`run ${id} already exists or is scheduled twice; use a different --out or task selection`);
+				occupied.add(id);
+			}
+		}
+	}
+	const token = resolveToken();
+	mkdirSync(runsDir, { recursive: true });
 
 	const meta = {
 		mode: "run",

@@ -131,6 +131,8 @@ Consultation replay checks the reconstructed input against the captured provider
 before interpreting its response.
 Outcome replay now preserves a recorded context-limit refusal and distinguishes it from
 a missing answer.
+Comparison launch preserves existing runs and skips the provider when credential lookup
+fails.
 
 ## 2.4.0 release
 
