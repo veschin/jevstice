@@ -27,6 +27,8 @@
   An invalid deliverable no longer interrupts the report for the run.
 - Comparison reports derive delivery from the complete native journal. New receipts redact
   provider keys echoed in host replies or command output.
+- Offline consultation replay rejects missing inputs or inputs that disagree with the
+  captured provider request.
 
 ## 2.4.0 - 2026-11-22
 

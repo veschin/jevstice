@@ -79,11 +79,19 @@ test("offline receipts exercise real interpretation without an available transpo
 	}
 });
 
-test("replay rejects normalization questions that disagree with the captured SDK request", async () => {
+test.each(["normalization questions", "owner request", "context", "boolean meanings", "missing input"])(
+	"replay rejects %s that disagree with the captured SDK request", async field => {
 	const report = await runBaseline(["--offline"], {});
-	const receipt = report.receipts.find((row: { id: string }) => row.id === "invalid-choice");
-	receipt.judgeQuestions[0].options.unoffered = "Not in the outbound request.";
-	const dir = mkdtempSync(join(tmpdir(), "jev-baseline-question-mismatch-"));
+	const id = field === "normalization questions" ? "invalid-choice" : "return-copy";
+	const receipt = report.receipts.find((row: { id: string; arm: string }) => row.id === id && row.arm === "wrapper");
+	switch (field) {
+		case "normalization questions": receipt.judgeQuestions[0].options.unoffered = "Not in the outbound request."; break;
+		case "owner request": receipt.consultInput.request = "Only assess the requested file."; break;
+		case "context": receipt.consultInput.params.context = "No copy should be created."; break;
+		case "boolean meanings": receipt.consultInput.params.trueMeaning = "The owner wants no copy."; break;
+		case "missing input": delete receipt.consultInput; break;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "jev-baseline-binding-mismatch-"));
 	try {
 		const path = join(dir, "receipts.json");
 		await Bun.write(path, JSON.stringify(report));

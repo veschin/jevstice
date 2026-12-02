@@ -369,10 +369,28 @@ function rates(rows: readonly { result: Decision; expected: Expected }[], unit: 
 
 const unavailable: JudgeOutcome = { ok: false, kind: "unavailable", problem: "the direct SDK call did not return a usable response" };
 
-async function interpretConsult({ request, params }: NonNullable<Receipt["consultInput"]>, normalized: JudgeOutcome): Promise<Decision> {
+async function interpretConsult(receipt: Receipt, normalized: JudgeOutcome): Promise<Decision> {
+	const input = receipt.consultInput;
+	if (input === undefined) throw new Error("Missing consultation input");
+	const { request, params } = input;
+	const captured = asRecord(receipt.request.state);
 	const state = freshState();
-	registerTask(state, request);
-	return consultDecision(await consult({ judge: async () => normalized, config: DEFAULT_CONFIG }, state, params));
+	if (captured?.["registeredTask"] === null) {
+		const messages = captured["ownerMessages"];
+		if (!Array.isArray(messages) || messages.at(-1) !== request) throw new Error("Native consultation request changed");
+	} else registerTask(state, request);
+	const fields = ["registeredTask", "question", "context", "quotes"];
+	let bound = false;
+	// The receipt retains owner history and plan state; the local interpreter only rebuilds the submitted inputs.
+	const outcome = await consult({ config: DEFAULT_CONFIG, judge: async (material, questions) => {
+		const replayed = asRecord(material);
+		if (!fields.every(field => JSON.stringify(replayed?.[field]) === JSON.stringify(captured?.[field])) ||
+			JSON.stringify(buildQuestions(questions)) !== JSON.stringify(receipt.request.questions)) return unavailable;
+		bound = true;
+		return normalized;
+	} }, state, params);
+	if (!bound) throw new Error("Consultation inputs do not match the outbound request");
+	return consultDecision(outcome);
 }
 
 const normalizationDisagreements = (receipts: readonly Receipt[]) => receipts
@@ -407,8 +425,9 @@ async function replayReport(path: string) {
 		delete receipt.replay;
 		delete receipt.replayDecision;
 		if (Object.hasOwn(receipt, "response")) receipt.replay = normalizeAnswers(receipt.judgeQuestions, receipt.response);
+		if (receipt.stage === "consult" && receipt.consultInput === undefined) throw new Error("Missing consultation input");
 		if (receipt.consultInput !== undefined && receipt.replay !== undefined) {
-			receipt.replayDecision = await interpretConsult(receipt.consultInput, receipt.replay);
+			receipt.replayDecision = await interpretConsult(receipt, receipt.replay);
 		}
 	}
 	const replayedOutcomes = [];
@@ -515,7 +534,7 @@ async function run(mode: "offline" | "live", model: string, useNative: boolean) 
 	const interpretDirect = async (receipt: Receipt) => {
 		const normalized = await submit(receipt).then(raw => normalizeAnswers(receipt.judgeQuestions, raw), () => unavailable);
 		receipt.normalized = normalized;
-		return interpretConsult(receipt.consultInput!, normalized);
+		return interpretConsult(receipt, normalized);
 	};
 
 	const consultationRows = [];
