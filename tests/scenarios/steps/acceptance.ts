@@ -857,7 +857,7 @@ given("recorded code changes and a running verification for an approved requirem
 		coverage: { probability: 0.95 },
 		item_1: { probability: 0.95 },
 		requirement_1: { label: "observed" },
-		requirement_1_execution: { label: "evidence_2" },
+		requirement_1_execution: question => ({ label: question.options?.["evidence_2"] === undefined ? "none" : "evidence_2" }),
 		requirement_1_code: { label: "evidence_1" },
 	});
 	const pi = fakePi();
@@ -917,12 +917,14 @@ when("the executor edits the code and checks again without rerunning verificatio
 	await checkOutcome(world);
 });
 
-then("Jev asks for execution evidence and does not reuse the previous verdict", value => {
+then("Jev reports the requirement as missing evidence and does not reuse the previous verdict", value => {
 	const world = w(value);
 	const result = toolDetails(world.toolResult);
-	expect(result["missingEvidence"]).toEqual(["execution"]);
-	expect(result["approved"]).not.toBe(true);
-	expect(world.calls).toHaveLength(2);
+	expect(result).toMatchObject({
+		approved: false, missing: [OUTCOME_REQUEST],
+		requirements: [{ execution: { status: "none" }, code: { quote: expect.stringContaining("export const coverage = 0;") } }],
+	});
+	expect(world.calls).toHaveLength(3);
 });
 
 given("a registered plan with an observed result for its task", async value => {
@@ -946,8 +948,11 @@ then("the plan task passes with the recorded test output as its basis", value =>
 
 then("Jev runs an integrated review and reports its own evidence and verdict", value => {
 	const world = w(value);
-	const checks = world.autoCalls?.map(call => asRecord(call.state)?.["check"]);
-	expect(checks?.slice(-2)).toEqual(["plan_task", "integrated_review"]);
+	const checks = world.autoCalls?.flatMap(call => {
+		const check = asRecord(call.state)?.["check"];
+		return check === "plan_task" || check === "integrated_review" ? [check] : [];
+	});
+	expect(checks).toEqual(["plan_task", "integrated_review"]);
 	const result = toolDetails(world.toolResult);
 	const overall = asRecord(result["overall"]);
 	expect(result["approved"]).toBe(true);

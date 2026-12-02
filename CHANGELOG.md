@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 2.4.1 - 2026-12-02
+
+### Fixed
+
+- Outcome acceptance ignores verification that spans an observed workspace mutation.
+  An older Bash run cannot replace a newer result for the same command.
+- File edits invalidate the affected code observations and citations, including through
+  relative aliases and raw line selectors. Empty or failed reads retire the earlier citation.
+- `/jev-status` and `jev_context` distinguish pending, current, and historical outcomes.
+  Concurrent manual and automatic checks share one result ID for the same evidence.
+- Outcome acceptance can use code alone if the judge marks execution unnecessary.
+  An inconclusive integrated review no longer asks for a rerun by default.
+- Consultations retain distinct decisions. Reordering equivalent alternatives or evidence
+  after an inconclusive answer does not trigger a repeat judgment.
+- Acceptance cites observations by ID to reduce request size. Model context-limit rejections
+  no longer count as service outages.
+- Changing diagnostic modes preserves tracking of pending mutations without reusing their
+  results. Work and completion do not wait for Jev.
+
 ## 2.4.0 - 2026-11-22
 
 ### Added

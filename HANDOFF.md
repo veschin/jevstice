@@ -1,5 +1,125 @@
 # Jevstice handoff
 
+## Consultation and outcome evidence
+
+Ordinary outcome rejects verification that spans an observed workspace mutation, including a
+background job whose launch receipt arrives after the mutation. The job still settles. The
+controller uses native observations, not a continuous filesystem snapshot; changes outside
+the host's observed tool stream are not covered by this claim.
+
+The native OMP workflow with `openai-codex/gpt-6-luna` passed the host smoke, including mounted
+Jev calls and observed work (`/tmp/jev-live-smoke-lpaudy/summary.json`). The plan diagnostic
+accepted one of three tasks; the host smoke result does not imply plan acceptance. The
+DeepSeek attempt was rejected before tool execution with `402 Insufficient Balance`.
+
+The isolated OMP RPC probe (`bun tools/native-diagnostics.ts`) shows `Pending` without adding a
+verdict, including through `/jev-status`. Status commands no longer enter the owner's task input.
+An in-flight check does not delay session settlement. See
+[`tools/README.md`](tools/README.md#issue-3-task-and-integrated-acceptance) for native receipts
+and the comparison against the live synthetic cohort.
+
+A paired TypeSafe probe on eight requirements and twelve synthetic observations reproduced
+`max_tokens_exceeded` with 223,468 request bytes. Referencing evidence by ID reduced the real
+request to 46,068 bytes without removing any observations. The same service returned all 24
+answers, and the ordinary outcome path reviewed all eight requirements.
+
+JEV-08 also ran the existing `workflow-comparison.ts` on `slug` with one run per arm. Both
+sets of files passed independent checks. The baseline reached its deadline without a final
+response; the candidate completed. This single pair does not establish a causal difference.
+See the linked tools reference for the exact commands and receipt semantics.
+
+Post-audit verification: `bun run typecheck` and deep Code Guard passed; nine focused files
+passed 320 tests with `JEV_TEST_NATIVE_BASELINE=1`, and the selected Gherkin suites passed 92
+scenarios. `bun tools/native-diagnostics.ts` passed on OMP 19.4.1
+(`/tmp/jev-native-diagnostics-ITrLsO/summary.json`).
+
+The saved TypeSafe export replays all 11 outcome cases without transport. Replaying after the
+message correction changes only the quota-defect explanation, not its inconclusive status
+(`/tmp/jev-audit-replay-final.qfZGwd.json`). The archived two-arm comparison verified 5/5
+artifact checks per arm; `diagnosticCallsDelta` is null because two candidate eval operations
+have no dispatch receipts (`/tmp/jev-j08-codex-auth.FafFDr/summary.json`).
+The advisory session outcome (`result-21`) left three requirements unresolved and recorded
+neither approval nor a defect.
+
+The lifecycle follow-up reproduced three failures before the fix: late launch receipts after
+an off/on round trip, lost verification on registration of the same request, and stale
+feedback after a fresh read-only command. After the fix, deep Code Guard and `bun run
+typecheck` passed, along with 68 controller tests and 78 selected Gherkin scenarios.
+`bun tools/native-diagnostics.ts` passed on OMP 19.4.1
+(`/tmp/jev-native-diagnostics-iyjij2/summary.json`), including completion before the judge
+replied and a successful write without a judge key.
+
+The cross-request audit reproduced stale verification after an earlier request's late
+mutation and reproduced lost acceptance after a mounted `--json` call on OMP. The final
+checks passed: deep Code Guard, `bun run typecheck`, 70 controller tests, 78 selected Gherkin
+scenarios, and `bun tools/native-diagnostics.ts` on OMP 19.4.1
+(`/tmp/jev-native-diagnostics-O3V8aK/summary.json`). The controller tests cover both background
+and synchronous results from the earlier request; the native run covers the mounted alias
+and confirms ordinary completion while the judge is pending or unavailable.
+
+The mode round-trip audit reproduced three false approvals or replays: a mutation already
+pending when checks were switched off, a launch receipt arriving after re-enabling, and a
+synchronous terminal receipt arriving after re-enabling. The regression tests also verify
+settlement via context and native `wait` while checks are off. Deep Code Guard, `bun run
+typecheck`, 74 controller tests and 78 selected Gherkin scenarios passed. The native smoke
+on OMP 19.4.1 confirmed completion before the judge replied and a successful write without
+a key (`/tmp/jev-native-diagnostics-BdPkaW/summary.json`).
+
+The background-verification race reproduced in both manual and automatic outcome checks.
+A read-only launch reported after the judge was called used to leave its answer current.
+The controller now advances the observation version without changing the source revision.
+Deep Code Guard, `bun run typecheck`, 76 controller tests, and 78 selected Gherkin scenarios
+passed. The OMP 19.4.1 smoke passed (`/tmp/jev-native-diagnostics-OAZknf/summary.json`),
+including session completion before the judge replied and a successful write without a key.
+
+The shared-outcome audit reproduced two historical records for one in-flight judge request
+joined by both manual and automatic acceptance. The shared request now writes and returns
+a single result ID. Deep Code Guard, `bun run typecheck`, 77 controller tests, and 78 selected
+Gherkin scenarios passed. The OMP 19.4.1 native smoke passed
+(`/tmp/jev-native-diagnostics-pXqAKe/summary.json`), including completion before the judge
+replied and a successful write without a key.
+
+The Bash output audit reproduced a current approval after a mutating result had arrived
+but before its host artifact finished reading. Regression tests cover the invalidation,
+recovered output, missing artifacts, superseding mutations, and concurrent independent
+receipts. Deep Code Guard, `bun run typecheck`, 81 controller tests, and 85 selected Gherkin
+scenarios passed. The OMP 19.4.1 native smoke passed
+(`/tmp/jev-native-diagnostics-87HsHV/summary.json`), including completion before the judge
+replied and a successful write without a key.
+
+The file-evidence audit reproduced four failures: stale outcome code after a failed batch or
+relative alias, and stale fact-check evidence after a failed batch or multi-path AST edit.
+All four regressions passed after the repair. Deep Code Guard, `bun run typecheck`, 97 focused
+tests, and 85 selected Gherkin scenarios passed. The OMP 19.4.1 native smoke passed
+(`/tmp/jev-native-diagnostics-QUCuv3/summary.json`), including completion before the judge
+replied and a successful write without a key.
+
+The delayed-read audit reproduced stale citation reuse after a matching edit, a newer read,
+an objective switch, and an off/on round trip. The regressions also confirm that an unrelated
+edit does not discard an otherwise valid read and that a fresh read restores citation support.
+Deep Code Guard, `bun run typecheck`, 102 focused tests, and 85 selected Gherkin scenarios
+passed. The OMP 19.4.1 native smoke passed (`/tmp/jev-native-diagnostics-MBynG1/summary.json`),
+including completion before the judge replied and a successful write without a key.
+
+The expired-source audit reproduced seven stale fact-check cases: empty or failed native
+reads and foreground or background Bash results, and a late mutation from the prior
+diagnostic mode. Historical verdicts stay readable but cannot verify the expired quotes.
+Deep Code Guard, `bun run typecheck`, 109 focused tests, and 85 selected Gherkin scenarios
+passed. The OMP 19.4.1 native smoke passed (`/tmp/jev-native-diagnostics-Bq8CQB/summary.json`),
+including completion before the judge replied and a successful write without a key.
+
+The background receipt audit reproduced three stale-result cases for the same Bash command:
+an older success after newer foreground or background output, and an older failure after
+newer foreground output. The tests also confirm that different commands remain independent.
+Deep Code Guard, `bun run typecheck`, 113 focused tests, and 85 selected Gherkin scenarios
+passed. The OMP 19.4.1 native smoke passed (`/tmp/jev-native-diagnostics-JrEvTF/summary.json`),
+including background verification across revisions, completion before the judge replied,
+and a successful write without a key.
+
+The 2.4.1 release candidate was verified from the selected commit diff, without local demos
+or unrelated worktree changes. See [the release checks](tools/README.md#241-verification)
+for the commands, evidence, and limits.
+
 ## 2.4.0 release
 
 Jevstice 2.4.0 adds optional issue and backlog diagnostics. The issue diagnostic separates author preparation and readback from developer understanding, development and acceptance. The backlog diagnostic offers review, resumption and cleanup proposals.

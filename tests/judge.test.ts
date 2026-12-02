@@ -185,27 +185,33 @@ describe("T1 - fail-closed normalization", () => {
 		const headers = new Headers({ "x-typesafe-request-id": "secret-header" });
 		const httpError = (status: number) => APIError.fromResponse(status, { detail: "secret-body" }, headers);
 		const cause = new Error("secret-cause");
-		const cases: Array<[unknown, string]> = [
+		const cases: Array<[unknown, string, "unusable"?]> = [
 			[httpError(401), "the judge service rejected authentication or authorization"],
 			[httpError(403), "the judge service rejected authentication or authorization"],
 			[httpError(429), "the judge service rate limit was exceeded"],
 			[new APITimeoutError(12345, { cause }), "the judge request timed out"],
 			[new APIConnectionError("secret-connection", { cause }), "the connection to the judge service failed"],
 			[httpError(400), "the judge service rejected the request as invalid"],
+			[APIError.fromResponse(400, { detail: { error_type: "max_tokens_exceeded", echo: "secret-body" } }, headers),
+				"the judge service rejected the request because it exceeded the model context limit", "unusable"],
+			[APIError.fromResponse(422, { detail: { message: "secret-body", error_type: "max_tokens_exceeded" } }, headers),
+				"the judge service rejected the request because it exceeded the model context limit", "unusable"],
+			[APIError.fromResponse(400, { message: 'secret-body "error_type": "max_tokens_exceeded"' }, headers),
+				"the judge service rejected the request as invalid"],
 			[httpError(422), "the judge service rejected the request as invalid"],
 			[httpError(503), "the judge service returned an HTTP error"],
 			[httpError(404), "the judge service returned an HTTP error"],
 			[new Error("401 authentication rejected secret-error"), "the judge request failed unexpectedly"],
 			[{ status: 401, message: "secret-thrown-value" }, "the judge request failed unexpectedly"],
 		];
-		for (const [error, problem] of cases) {
+		for (const [error, problem, kind = "unavailable"] of cases) {
 			const judge = createTypeSafeJudge({
 				resolveKey: async () => "secret-key",
 				createClient: () => ({
 					systemOne: async () => { throw error; },
 				}),
 			});
-			expect(await judge("secret-evidence", [DECISION])).toEqual({ ok: false, kind: "unavailable", problem });
+			expect(await judge("secret-evidence", [DECISION])).toEqual({ ok: false, kind, problem });
 		}
 	});
 

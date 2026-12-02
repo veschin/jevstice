@@ -1277,15 +1277,15 @@ describe("observedOutcome - one ordinary result check", () => {
 		expect(outcome.text).toContain("defect");
 	});
 
-	test("missing code or execution evidence is a no-judge prerequisite", async () => {
+	test("no evidence is a no-judge prerequisite", async () => {
 		const state = observedState(["The report renders the coverage."]);
 		const { deps, calls } = depsFor({});
-		const outcome = await observedOutcome(deps, state, [CODE]);
+		const outcome = await observedOutcome(deps, state, []);
 		expect(outcome.ok).toBe(false);
 		expect(calls).toHaveLength(0);
 		expect(outcome.details?.["skipped"]).toBe(true);
-		expect(outcome.details?.["prerequisite"]).toBe("code and execution evidence");
-		expect(outcome.details?.["missingEvidence"]).toEqual(["execution"]);
+		expect(outcome.details?.["prerequisite"]).toBe("code or execution evidence");
+		expect(outcome.details?.["missingEvidence"]).toEqual(["execution", "code"]);
 	});
 
 	test("no approved requirements is a prerequisite with no judge call", async () => {

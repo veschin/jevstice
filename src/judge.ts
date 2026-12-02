@@ -51,7 +51,7 @@ export interface JudgeAnswer {
  * The adapter's result: typed answers, or the problem that prevented a usable one. `kind` separates
  * the failures the executor must read differently (FR-20): `unavailable` is the judge failing to
  * answer (transport, authentication, a missing key), `unusable` is an answer that could not be read
- * or a request refused before the call. Neither counts as an approval; only `unavailable` counts
+ * or a request rejected because of its content. Neither counts as an approval; only `unavailable` counts
  * towards the availability bound (FR-21).
  */
 export type JudgeOutcome =
@@ -267,6 +267,10 @@ export function createTypeSafeJudge(deps: {
 			const raw = await client.systemOne({ state: state as EntryType, questions: buildQuestions(questions), model });
 			return normalizeAnswers(questions, raw);
 		} catch (error) {
+			if (error instanceof APIError && (error.status === 400 || error.status === 422) &&
+				asRecord(asRecord(error.body)?.["detail"])?.["error_type"] === "max_tokens_exceeded") {
+				return { ok: false, kind: "unusable", problem: "the judge service rejected the request because it exceeded the model context limit" };
+			}
 			return { ok: false, kind: "unavailable", problem: judgeFailureProblem(error) };
 		}
 	};

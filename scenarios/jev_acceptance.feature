@@ -166,7 +166,7 @@ Feature: Check the delivered outcome against observed work
     Then the outcome passes and cites the recorded code and completed test output
     And repeating the check on unchanged work returns the verdict without another judgment
     When the executor edits the code and checks again without rerunning verification
-    Then Jev asks for execution evidence and does not reuse the previous verdict
+    Then Jev reports the requirement as missing evidence and does not reuse the previous verdict
 
   @jev_acceptance_17
   Scenario: Passing the plan task lets Jev check the assembled result separately

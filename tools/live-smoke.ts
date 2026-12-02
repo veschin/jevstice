@@ -927,38 +927,61 @@ Run '${scenario.implementation.command.join(" ")}' and read its output.
  * that consumer-visible wrapper as the logical tool event so verification sees `jev_*` calls.
  */
 export function normalizeHostEvent(event: HostEvent): HostEvent {
-	if (event.type !== "tool_execution_end") return event;
+	if (event.type !== "tool_execution_end" || event.toolName !== "write") return event;
 	const xdev = asRecord(eventDetails(event)["xdev"]);
-	if (xdev === undefined || typeof xdev["tool"] !== "string") return event;
-	const inner = asRecord(xdev["inner"]);
+	const tool = xdev?.["tool"];
+	const inner = asRecord(xdev?.["inner"]);
+	const path = asRecord(event.args)?.["path"];
+	if (typeof tool !== "string" || !tool.startsWith("jev_") || inner === undefined ||
+		(path !== undefined && path !== `xd://${tool}`)) return event;
 	const outer = asRecord(event.result) ?? {};
 	return {
 		...event,
-		toolName: xdev["tool"],
-		args: xdev["args"],
-		result: { ...outer, details: inner ?? {} },
+		toolName: tool,
+		args: xdev?.["args"],
+		result: { ...outer, details: inner },
 	};
+}
+
+export function* mountedJevToolEvents(event: HostEvent): Iterable<HostEvent & { toolName: string }> {
+	if (event.type !== "tool_execution_end" || event.toolName !== "bash") return;
+	const commands = eventDetails(event)["toolCommands"];
+	if (!Array.isArray(commands)) return;
+	for (const value of commands) {
+		const receipt = asRecord(value);
+		const tool = receipt?.["tool"];
+		const exitCode = receipt?.["exitCode"];
+		const args = asRecord(receipt?.["args"]);
+		const inner = asRecord(receipt?.["inner"]);
+		if (typeof tool !== "string" || !tool.startsWith("jev_") || receipt?.["mode"] !== "execute" ||
+			args === undefined || inner === undefined || typeof exitCode !== "number" || !Number.isInteger(exitCode)) continue;
+		yield {
+			...event,
+			toolName: tool,
+			args,
+			isError: exitCode !== 0,
+			result: { ...asRecord(event.result), details: inner },
+		};
+	}
 }
 
 export function normalizeHostEvents(events: HostEvent[]): HostEvent[] {
 	const normalized: HostEvent[] = [];
+	const writes = new Map<string, unknown>();
 	for (const event of events) {
+		const id = event.toolCallId;
+		if (event.toolName === "write" && typeof id === "string") {
+			if (event.type === "tool_execution_start") writes.set(id, event.args);
+			else if (event.type === "tool_execution_end") {
+				const args = writes.get(id) ?? event.args;
+				writes.delete(id);
+				normalized.push(normalizeHostEvent(args === event.args ? event : { ...event, args }));
+				continue;
+			}
+		}
 		normalized.push(normalizeHostEvent(event));
 		if (event.type !== "tool_execution_end" || event.toolName !== "bash") continue;
-		const commands = eventDetails(event)["toolCommands"];
-		if (!Array.isArray(commands)) continue;
-		for (const value of commands) {
-			const receipt = asRecord(value);
-			const tool = receipt?.["tool"];
-			if (typeof tool !== "string" || !tool.startsWith("jev_") || receipt?.["mode"] !== "execute") continue;
-			normalized.push({
-				...event,
-				toolName: tool,
-				args: receipt["args"],
-				isError: receipt["exitCode"] !== 0,
-				result: { ...asRecord(event.result), details: asRecord(receipt["inner"]) ?? {} },
-			});
-		}
+		for (const mounted of mountedJevToolEvents(event)) normalized.push(mounted);
 	}
 	return normalized;
 }
@@ -1039,20 +1062,28 @@ export function verifyHost(scenario: Scenario, rawEvents: HostEvent[]): { pass: 
 			}
 		}
 	} else {
-		const wroteModule = ends.find(
-			event =>
-				event.toolName === "write" &&
-				argsOf(event)?.["path"] === "src/slug.ts" &&
-				event.isError !== true &&
-				(finalizeEventIndex < 0 || events.indexOf(event) > finalizeEventIndex),
+		const paths = new Set(Object.keys(scenario.implementation.files));
+		const wroteModule = ends.some(event =>
+			event.toolName === "write" && argsOf(event)?.["path"] === scenario.probePath && event.isError !== true &&
+			events.indexOf(event) > finalizeEventIndex,
 		);
-		if (wroteModule === undefined) problems.push("the workflow never wrote src/slug.ts after the plan review");
-		const testRun = ends.find(event => {
+		if (!wroteModule) problems.push(`the workflow never wrote ${scenario.probePath} after the plan review`);
+		const lastArtifactChange = events.findLastIndex(event =>
+			event.type === "tool_execution_end" && (event.toolName === "write" || event.toolName === "edit") &&
+			event.isError !== true && paths.has(String(argsOf(event)?.["path"] ?? "")),
+		);
+		const expectedCommand = scenario.implementation.command.join(" ");
+		const testRun = ends.findLast(event => {
 			const command = argsOf(event)?.["command"];
-			return event.toolName === "bash" && typeof command === "string" && command.includes("bun test");
+			return event.toolName === "bash" && typeof command === "string" &&
+				command.trim().replace(/\s+/g, " ") === expectedCommand &&
+				events.indexOf(starts.find(start => start.toolCallId === event.toolCallId) ?? event) > lastArtifactChange;
 		});
 		if (testRun === undefined) problems.push("the workflow never ran the bun test command");
-		else if (testRun.isError === true) problems.push("the bun test command failed");
+		else if (testRun.isError === true || asRecord(testRun.result)?.["isError"] === true ||
+			(typeof eventDetails(testRun)["exitCode"] === "number" && eventDetails(testRun)["exitCode"] !== 0)) {
+			problems.push("the bun test command failed");
+		}
 		const acceptedRevisions: number[] = [];
 		for (const aspect of ["business", "architecture"]) {
 			const attempts = ends.filter(event => event.toolName === "jev_acceptance" && argsOf(event)?.["aspect"] === aspect);

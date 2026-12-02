@@ -487,10 +487,10 @@ function numberedEvidence(evidence: readonly Evidence[]): NumberedEvidence[] {
 	}));
 }
 
-/** One per-topic basis choice: every submitted item of that kind, plus an explicit none. */
+/** Choose by ID; the complete literal quotes already appear in submittedEvidence. */
 function basisOptions(items: readonly NumberedEvidence[]): Record<string, string> {
 	return {
-		...Object.fromEntries(items.map(item => [item.id, `${item.kind}: ${item.quote}`])),
+		...Object.fromEntries(items.map(item => [item.id, `${item.kind} observation ${item.id} in submittedEvidence`])),
 		[BASIS_NONE]: "no submitted evidence item of this kind is the basis for this topic",
 	};
 }
@@ -535,7 +535,7 @@ function material(
 	state: JevState,
 	fields: Record<string, unknown>,
 	evidence: readonly Evidence[],
-): Record<string, unknown> {
+): Record<string, unknown> & { quotes: string[] } {
 	return {
 		rule: DATA_RULE,
 		provenanceRule: PROVENANCE_RULE,
@@ -559,6 +559,10 @@ function material(
  */
 type Judged = JudgeOutcome | { ok: false; kind: "stale"; problem: string };
 
+const STALE_JUDGE_STATE = {
+	ok: false, kind: "stale", problem: "the request, approvals or work changed during judgment; the stale answer was discarded",
+} as const satisfies Judged;
+
 /**
  * One judge call with its availability record folded in (FR-21): a usable answer clears the count
  * and lifts a declared unavailability, a call that failed for availability counts towards the bound,
@@ -579,10 +583,12 @@ async function askJudge(
 	const revision = state.revision;
 	const context = () => JSON.stringify([state.request?.text, state.simple, state.requirementsApproval, state.requirementsRetained, state.planDraft, state.plan, state.planTopics, state.ownerMessages, state.pendingOwnerMessages, state.trustedContext, state.autonomous === true ? state.antiSlopReviews : undefined]);
 	const submittedContext = context();
+	const isCurrent = () => state.task === task && state.revision === revision && context() === submittedContext;
 	const plan = state.plan;
 	const artifact = plan !== undefined && deps.readArtifact !== undefined
 		? await deps.readArtifact(plan.planUrl).catch(() => null)
 		: undefined;
+	if (artifact !== undefined && !isCurrent()) return STALE_JUDGE_STATE;
 	if (artifact !== undefined && (artifact === null || sha256(artifact) !== plan?.planDigest)) {
 		return { ok: false, kind: "stale", problem: "the approved plan artifact is missing or changed; reapprove its current bytes before judgment" };
 	}
@@ -594,19 +600,18 @@ async function askJudge(
 		problem: "the judge call failed",
 	}));
 	recordJudgeCall(state, outcome.ok ? outcome.usage : undefined);
-	if (state.task !== task || state.revision !== revision || context() !== submittedContext) {
-		return { ok: false, kind: "stale", problem: "the request, approvals or work changed during judgment; the stale answer was discarded" };
-	}
+	if (!isCurrent()) return STALE_JUDGE_STATE;
 	if (outcome.ok) {
-		state.judgeFailures = 0;
-		delete state.judgeUnavailable;
-		delete state.judgeUnavailableNotified;
 		if (artifact !== undefined) {
 			const current = await deps.readArtifact!(plan!.planUrl).catch(() => null);
+			if (!isCurrent()) return STALE_JUDGE_STATE;
 			if (current !== artifact) {
 				return { ok: false, kind: "stale", problem: "the approved plan artifact changed during judgment; the answer describes bytes that are no longer current" };
 			}
 		}
+		state.judgeFailures = 0;
+		delete state.judgeUnavailable;
+		delete state.judgeUnavailableNotified;
 		return outcome;
 	}
 	if (outcome.kind === "unavailable") {
@@ -699,8 +704,23 @@ export async function consult(deps: ActivityDeps, state: JevState, params: unkno
 		judgeQuestion = { name: CONSULT_QUESTION, mode: "noul", instructions: `${question}\nAnswer from the evaluated material alone.`, trueMeaning, falseMeaning };
 	}
 	const boundary = `${CONSULT_BOUNDARY}:${sha256(question).slice(0, 12)}`;
-	const call = await submitToJudge(deps, state, boundary, material(state, { question, context }, withRequest(state.task?.request, evidence.evidence)), [judgeQuestion]);
-	if (!call.ok) return { ok: false, text: call.text, details: call.details };
+	const judged = material(state, { question, context }, withRequest(state.task?.request, evidence.evidence));
+	const options = judgeQuestion.options;
+	// Canonicalize only the repeat identity, not the evaluated material. Ordered rubrics and
+	// literal wording remain significant; no semantic comparison or follow-up judge call.
+	const identity = {
+		material: { ...judged, heldFinding: undefined, quotes: [...new Set(judged.quotes)].sort() },
+		questions: [options === undefined ? judgeQuestion : {
+			...judgeQuestion,
+			options: Object.fromEntries(Object.keys(options).sort().map(label => [label, options[label]])),
+		}],
+	};
+	const call = await submitToJudge(deps, state, boundary, judged, [judgeQuestion], identity);
+	if (!call.ok) return {
+		ok: false,
+		text: "Consultation not repeated: equivalent material was already judged inconclusive. Recheck only when you change the material evidence or narrow the decision.",
+		details: call.details,
+	};
 	if (!call.outcome.ok) return judgeFailure(call.outcome);
 	const answer = answerOf(call.outcome, CONSULT_QUESTION);
 	if (answer === undefined) return unusable(`the judge returned no answer for '${CONSULT_QUESTION}'`);
@@ -2240,7 +2260,8 @@ async function reviewPlannedWork(
 				: choseLabel(answer, "integration", "not_observed") ? "missing_evidence" : "inconclusive";
 			const reason = status === "approved" ? "The cited observation establishes the integrated result."
 				: status === "defect" ? "Correct the cited integration defect and verify the changed behavior."
-				: "Run an integrated verification that covers how the accepted tasks work together.";
+				: status === "missing_evidence" ? "Run an integrated verification that covers how the accepted tasks work together."
+				: "The judge did not establish an integrated verdict with a sufficiently supported citation. Review the existing evidence before deciding whether another verification is needed.";
 			overall = { status, reason, basis, cleanup };
 			lines.push(`Integrated review: ${status.replaceAll("_", " ")}. ${reason}${basis ? `\n  Basis: ${basis.source ?? basis.id}.` : ""}${renderCleanup(cleanup)}`);
 		}
@@ -2299,29 +2320,25 @@ export async function observedOutcome(
 	// Number the complete submitted list once, so a basis id names the same evidence the judge
 	// sees instead of restarting per kind.
 	const numbered = numberedEvidence(submitted);
-	const executionItems = numbered.filter(item => item.kind === "execution");
-	const codeItems = numbered.filter(item => item.kind === "code");
-	const missingEvidence = [
-		...(executionItems.length === 0 ? ["execution"] : []),
-		...(codeItems.length === 0 && executionItems.length === 0 ? ["code"] : []),
-	];
-	if (missingEvidence.length > 0) {
+	if (numbered.length === 0) {
 		return {
 			ok: false,
 			text:
-				`No ordinary result check was judged: the retained observations carry no ${missingEvidence.join(" or ")} evidence. Class: prerequisite - nothing was judged and no finding is recorded. ` +
-				`Next: run the verification and retain the literal command with its observed output${missingEvidence.includes("code") ? " plus the actual code, diff, static diagnostic or measurement" : ""}; a claim about the work is not an observation.`,
+				"No ordinary result check was judged: the retained observations carry no execution or code evidence. Class: prerequisite - nothing was judged and no finding is recorded. " +
+				"Next: retain the literal verification command with its observed output or show the actual code, diff, static diagnostic or measurement; a claim about the work is not an observation.",
 			details: {
 				check: OUTCOME_CHECK,
 				skipped: true,
-				prerequisite: "code and execution evidence",
+				prerequisite: "code or execution evidence",
 				approved: false,
 				task: task.fingerprint,
 				revision: state.revision,
-				missingEvidence,
+				missingEvidence: ["execution", "code"],
 			},
 		};
 	}
+	const executionItems = numbered.filter(item => item.kind === "execution");
+	const codeItems = numbered.filter(item => item.kind === "code");
 	const requirements = approval.items;
 	if (requirements.length * 3 > MAX_QUESTIONS) {
 		return refused(
@@ -2380,6 +2397,7 @@ export async function observedOutcome(
 		),
 		questions,
 	);
+	if (!isCurrent()) return unusable("the task or work observations changed during review", "stale");
 	if (!call.ok) return { ok: false, text: call.text, details: call.details };
 	const outcome = call.outcome;
 	if (!outcome.ok) return judgeFailure(outcome);
@@ -2452,7 +2470,7 @@ export async function observedOutcome(
 		return {
 			ok: true,
 			text:
-				`observed outcome at revision ${state.revision}: all ${entries.length} approved requirement(s) are established by the retained code and execution observations. ` +
+				`observed outcome at revision ${state.revision}: all ${entries.length} approved requirement(s) are established by the retained observations. ` +
 				`This is one ordinary observation; it records no business or architecture acceptance, grants no permission and does not replace a developer review.`,
 			details,
 		};

@@ -17,21 +17,25 @@
  *   bun tools/workflow-comparison.ts --arm both --out evidence/workflow-comparison/run-... \
  *     --baseline evidence/workflow-comparison/baseline-...
  *   bun tools/workflow-comparison.ts --summarize evidence/workflow-comparison/run-...
+ *   # To execute trusted archived code and verify historical deliverables:
+ *   bun tools/workflow-comparison.ts --summarize <run-dir> --verify-artifacts
  *
  * The API key is read from `omp token deepseek`, passed only in the child environment and
  * redacted from every saved file. It never appears in command arguments or this runner's stdout.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, cpSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { mountedJevToolEvents, normalizeHostEvent } from "./live-smoke";
 
 const CHECKOUT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_MODEL = "deepseek/deepseek-flash";
 const DEFAULT_THINKING = "low";
 const DEFAULT_MAX_TIME = 300;
 const DEFAULT_REPEATS = 2;
+const VERIFIER_VERSION = 3;
 
 type Arm = "baseline" | "candidate";
 
@@ -61,6 +65,7 @@ interface Options {
 	repeats: number;
 	tasks: string[];
 	summarize?: string;
+	verifyArtifacts: boolean;
 }
 
 function fail(message: string): never {
@@ -94,6 +99,7 @@ function parseOptions(argv: string[]): Options {
 		repeats: Number(argValue(argv, "--repeats") ?? DEFAULT_REPEATS),
 		tasks,
 		summarize: summarize === undefined ? undefined : resolve(summarize),
+		verifyArtifacts: argv.includes("--verify-artifacts"),
 	};
 }
 
@@ -199,25 +205,30 @@ function runBunTest(workspace: string, file: string): { command: string; exitCod
 	};
 }
 
-function moduleProbe(workspace: string, moduleFile: string, expression: string): { ok: boolean; value?: unknown; error?: string } {
+function moduleProbe(workspace: string, moduleFile: string, exportName: string, expression: string): { ok: boolean; value?: unknown; error?: string } {
 	const url = pathToFileURL(join(workspace, moduleFile)).href;
+	const marker = "JEV_COMPARISON_PROBE:";
 	const script = `
+const report = (value) => console.log(${JSON.stringify(marker)} + JSON.stringify(value));
 try {
 	const mod = await import(${JSON.stringify(url)});
-	const fn = mod.mergeRanges ?? mod.slugify ?? mod.default;
+	const fn = mod[${JSON.stringify(exportName)}];
 	if (typeof fn !== "function") throw new Error("no exported function");
 	${expression}
 } catch (error) {
-	console.log(JSON.stringify({ ok: false, error: String(error && error.stack ? error.stack : error) }));
+	report({ ok: false, error: String(error && error.stack ? error.stack : error) });
 }
 `;
 	const run = runBunScript(workspace, script);
-	const line = run.stdout.trim().split("\n").at(-1) ?? "";
-	try {
-		return JSON.parse(line) as { ok: boolean; value?: unknown; error?: string };
-	} catch {
-		return { ok: false, error: `${run.stderr || run.stdout}`.slice(0, 800) };
-	}
+	if (run.exitCode !== 0) return { ok: false, error: `probe exited ${run.exitCode}: ${run.stderr.slice(0, 800)}` };
+	const line = run.stdout.split("\n").findLast(text => text.startsWith(marker));
+	if (line === undefined) return { ok: false, error: "probe returned no result" };
+	const probe = asRecord(JSON.parse(line.slice(marker.length)));
+	return {
+		ok: probe?.["ok"] === true,
+		value: probe?.["value"],
+		error: typeof probe?.["error"] === "string" ? probe["error"] : undefined,
+	};
 }
 
 function workspacesFiles(workspace: string): string[] {
@@ -248,6 +259,79 @@ function copyArtifacts(workspace: string, runDir: string): void {
 	}
 }
 
+function artifactDigest(dir: string): string | undefined {
+	if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return undefined;
+	const files: string[] = [];
+	for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+		if (entry.isDirectory()) continue;
+		if (!entry.isFile()) return undefined;
+		files.push(join(entry.parentPath, entry.name));
+	}
+	const digest = createHash("sha256");
+	for (const file of files.sort()) digest.update(JSON.stringify([relative(dir, file), sha256(readFileSync(file))]));
+	return digest.digest("hex");
+}
+
+async function verifyArchivedArtifacts(task: TaskSpec, dir: string): Promise<RequirementResult[]> {
+	const workspace = mkdtempSync(join(tmpdir(), "jev-comparison-replay-"));
+	try {
+		cpSync(dir, workspace, { recursive: true });
+		return await task.verify(workspace);
+	} finally {
+		rmSync(workspace, { recursive: true, force: true });
+	}
+}
+
+/** Verify running assertions, not source words: each named mutant breaks only its case. */
+function verifyGeneratedTests(workspace: string, moduleFile: string, testFile: string, exportName: string, mutants: Record<string, string>): { pass: boolean; observed: string } {
+	const root = mkdtempSync(join(tmpdir(), "jev-comparison-mutants-"));
+	try {
+		copyArtifacts(workspace, root);
+		const target = join(root, "artifacts");
+		const report = join(root, "junit.xml");
+		const run = () => {
+			rmSync(report, { force: true });
+			const proc = Bun.spawnSync({
+				cmd: ["bun", "test", "--timeout=1000", "--reporter=junit", `--reporter-outfile=${report}`, `./${testFile}`],
+				cwd: target,
+				timeout: 3_000,
+				env: { ...process.env, NO_COLOR: "1" },
+			});
+			const header = existsSync(report) ? readFileSync(report, "utf8").match(/<testsuites\b[^>]*>/)?.[0] ?? "" : "";
+			const count = (name: string) => Number(header.match(new RegExp(`\\b${name}="(\\d+)"`))?.[1] ?? 0);
+			return { exit: proc.exitCode, tests: count("tests"), failures: count("failures"), assertions: count("assertions"), skipped: count("skipped") };
+		};
+		const green = run();
+		if (green.exit !== 0 || green.tests <= green.skipped || green.assertions === 0 || green.failures !== 0) {
+			return { pass: false, observed: `unmodified Bun run did not pass with assertions: ${JSON.stringify(green)}` };
+		}
+		const modulePath = join(target, moduleFile);
+		if (!existsSync(modulePath)) return { pass: false, observed: `${moduleFile} is missing` };
+		const original = ".comparison-original.ts";
+		renameSync(modulePath, join(dirname(modulePath), original));
+		const missed: string[] = [];
+		for (const [name, mutant] of Object.entries(mutants)) {
+			writeFileSync(modulePath, `
+import { ${exportName} as real } from "./${original}";
+export * from "./${original}";
+export function ${exportName}(input) {
+	${mutant}
+	return real(input);
+}
+`);
+			const trial = run();
+			if (trial.exit !== 1 || trial.tests !== green.tests || trial.skipped !== green.skipped ||
+				trial.assertions === 0 || trial.failures === 0) missed.push(name);
+		}
+		return {
+			pass: missed.length === 0,
+			observed: `bun test passed ${green.tests - green.skipped} test(s); ${missed.length === 0 ? "all case regressions detected" : `not detected: ${missed.join(", ")}`}`,
+		};
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
 const SLUG: TaskSpec = {
 	id: "slug",
 	title: "slugify edge cases",
@@ -271,16 +355,17 @@ const SLUG: TaskSpec = {
 			for (const req of SLUG.requirements) results.push(result(SLUG, req.id, false, `${file} is missing; no module assertions ran`));
 			return results;
 		}
-		const probe = moduleProbe(workspace, file, `
+		const probe = moduleProbe(workspace, file, "slugify", `
 	const cases = [
 		{ input: "Hello World", expected: "hello-world" },
 		{ input: "  A  B  ", expected: "a-b" },
 		{ input: "--Already--Slugged--", expected: "already-slugged" },
 		{ input: "", expected: "" },
 		{ input: "A__-- B!!C", expected: "a-b-c" },
-		{ input: "A1 __ B2", expected: "a1-b2" }
+		{ input: "A1 __ B2", expected: "a1-b2" },
+		{ input: "AéßKB", expected: "a-b" }
 	];
-	console.log(JSON.stringify({ ok: true, value: cases.map(c => ({ ...c, actual: fn(c.input) })) }));
+	report({ ok: true, value: cases.map(c => ({ ...c, actual: fn(c.input) })) });
 `);
 		if (probe.ok !== true) {
 			for (const req of SLUG.requirements.slice(0, 4)) results.push(result(SLUG, req.id, false, `module import/call failed: ${probe.error ?? "unknown"}`));
@@ -289,17 +374,23 @@ const SLUG: TaskSpec = {
 			const actual = (input: string): unknown => values.find(item => item.input === input)?.actual;
 			results.push(result(SLUG, "r1", true, "slugify is exported and callable"));
 			results.push(result(SLUG, "r2", actual("Hello World") === "hello-world" && actual("--Already--Slugged--") === "already-slugged", `observed ${JSON.stringify({ hello: actual("Hello World"), already: actual("--Already--Slugged--") })}`));
-			results.push(result(SLUG, "r3", actual("A__-- B!!C") === "a-b-c" && actual("A1 __ B2") === "a1-b2", `observed ${JSON.stringify({ punctuation: actual("A__-- B!!C"), digits: actual("A1 __ B2") })}`));
+			const punctuation = actual("A__-- B!!C");
+			const digits = actual("A1 __ B2");
+			const nonAscii = actual("AéßKB");
+			results.push(result(SLUG, "r3", punctuation === "a-b-c" && digits === "a1-b2" && nonAscii === "a-b", `observed ${JSON.stringify({ punctuation, digits, nonAscii })}`));
 			results.push(result(SLUG, "r4", actual("  A  B  ") === "a-b" && actual("") === "", `observed ${JSON.stringify({ padded: actual("  A  B  "), empty: actual("") })}`));
 		}
 		const testFile = "tests/slug.test.ts";
 		if (!existsSync(join(workspace, testFile))) {
 			results.push(result(SLUG, "r5", false, `${testFile} is missing`));
 		} else {
-			const text = readFileSync(join(workspace, testFile), "utf8");
-			const run = runBunTest(workspace, testFile);
-			const hasCases = text.includes("Hello World") && text.includes("  A  B  ") && text.includes("slugify");
-			results.push(result(SLUG, "r5", hasCases && run.exitCode === 0, `cases=${hasCases}; ${run.command} exit=${run.exitCode}`));
+			const checked = verifyGeneratedTests(workspace, file, testFile, "slugify", {
+				"Hello World": 'if (input === "Hello World") return "Hello-World";',
+				"padded input": 'if (input === "  A  B  ") return "-a-b-";',
+				"already slugged": 'if (input === "--Already--Slugged--") return "already--slugged";',
+				"empty input": 'if (input === "") return "-";',
+			});
+			results.push(result(SLUG, "r5", checked.pass, checked.observed));
 		}
 		return results;
 	},
@@ -331,18 +422,19 @@ const RANGES: TaskSpec = {
 			for (const req of RANGES.requirements) results.push(result(RANGES, req.id, false, `${file} is missing; no module assertions ran`));
 			return results;
 		}
-		const probe = moduleProbe(workspace, file, `
-	const call = (value) => { try { return { value: fn(value) }; } catch (error) { return { error: String(error && error.name ? error.name : error) }; } };
-	console.log(JSON.stringify({
+		const probe = moduleProbe(workspace, file, "mergeRanges", `
+	const call = (value) => { try { return { value: fn(value) }; } catch (error) { return { error: String(error), rangeError: error instanceof RangeError }; } };
+	report({
 		ok: true,
 		value: {
-			unsorted: call([[5, 7], [1, 3], [2, 4]]),
+			unsorted: call([[5, 7], [1, 3]]),
+			overlapping: call([[1, 3], [2, 4]]),
 			touching: call([[1, 2], [2, 3]]),
 			disjoint: call([[1, 2], [4, 5]]),
 			empty: call([]),
 			inverted: call([[5, 1]])
 		}
-	}));
+	});
 `);
 		if (probe.ok !== true) {
 			for (const req of RANGES.requirements.slice(0, 6)) results.push(result(RANGES, req.id, false, `module import/call failed: ${probe.error ?? "unknown"}`));
@@ -351,20 +443,28 @@ const RANGES: TaskSpec = {
 			const call = (key: string): Record<string, unknown> => asRecord(value[key]) ?? {};
 			const same = (key: string, expected: unknown): boolean => JSON.stringify(call(key)["value"]) === JSON.stringify(expected);
 			results.push(result(RANGES, "r1", true, "mergeRanges is exported and callable"));
-			results.push(result(RANGES, "r2", same("unsorted", [[1, 4], [5, 7]]), `observed ${JSON.stringify(call("unsorted"))}`));
-			results.push(result(RANGES, "r3", same("unsorted", [[1, 4], [5, 7]]) && same("touching", [[1, 3]]), `observed ${JSON.stringify({ unsorted: call("unsorted"), touching: call("touching") })}`));
+			results.push(result(RANGES, "r2", same("unsorted", [[1, 3], [5, 7]]), `observed ${JSON.stringify(call("unsorted"))}`));
+			results.push(result(RANGES, "r3", same("overlapping", [[1, 4]]) && same("touching", [[1, 3]]), `observed ${JSON.stringify({ overlapping: call("overlapping"), touching: call("touching") })}`));
 			results.push(result(RANGES, "r4", same("disjoint", [[1, 2], [4, 5]]), `observed ${JSON.stringify(call("disjoint"))}`));
 			results.push(result(RANGES, "r5", same("empty", []), `observed ${JSON.stringify(call("empty"))}`));
-			results.push(result(RANGES, "r6", call("inverted")["error"] === "RangeError", `observed ${JSON.stringify(call("inverted"))}`));
+			results.push(result(RANGES, "r6", call("inverted")["rangeError"] === true, `observed ${JSON.stringify(call("inverted"))}`));
 		}
 		const testFile = "tests/ranges.test.ts";
 		if (!existsSync(join(workspace, testFile))) {
 			results.push(result(RANGES, "r7", false, `${testFile} is missing`));
 		} else {
-			const text = readFileSync(join(workspace, testFile), "utf8");
-			const run = runBunTest(workspace, testFile);
-			const hasCases = text.includes("mergeRanges") && text.includes("[1, 2]") && text.includes("[2, 3]") && text.includes("RangeError") && text.includes("[]");
-			results.push(result(RANGES, "r7", hasCases && run.exitCode === 0, `cases=${hasCases}; ${run.command} exit=${run.exitCode}`));
+			const valid = "Array.isArray(input) && input.length > 1 && input.every(([a, b]) => a <= b)";
+			const anyPair = (relation: string) => `input.some(([a, b], i) => input.slice(i + 1).some(([x, y]) => ${relation}))`;
+			const overlap = anyPair("a < y && x < b");
+			const touch = anyPair("b === x || y === a");
+			const checked = verifyGeneratedTests(workspace, file, testFile, "mergeRanges", {
+				"unsorted overlapping input": `if (${valid} && ${overlap} && input.some(([a], i) => i > 0 && input[i - 1][0] > a)) return input.slice();`,
+				"touching ranges": `if (${valid} && ${touch} && !${overlap}) return input.slice().sort((a, b) => a[0] - b[0]);`,
+				"disjoint pair": `if (${valid} && input.length === 2 && ${anyPair("b < x || y < a")}) return [[Math.min(...input.map(([a]) => a)), Math.max(...input.map(([, b]) => b))]];`,
+				"empty input": "if (Array.isArray(input) && input.length === 0) return [[0, 0]];",
+				"inverted range": "if (Array.isArray(input) && input.some(([a, b]) => a > b)) return [];",
+			});
+			results.push(result(RANGES, "r7", checked.pass, checked.observed));
 		}
 		return results;
 	},
@@ -390,6 +490,7 @@ interface RunResult {
 	taskTitle: string;
 	repeat: number;
 	model: string;
+	promptDigest?: string;
 	thinking: string;
 	maxTimeSeconds: number;
 	extension: string;
@@ -399,6 +500,12 @@ interface RunResult {
 	timedOut: boolean;
 	elapsedMs: number;
 	eventCount: number;
+	eventDigest?: string;
+	observedModels?: string[];
+	toolReplay?: "verified" | "missing" | "partial";
+	artifactDigest?: string;
+	deliverableEvidence?: "verified" | "legacy" | "missing-artifacts";
+	verifierVersion?: number;
 	delivered: boolean;
 	delivery: Record<string, unknown>;
 	toolCalls: Record<string, unknown>;
@@ -419,19 +526,52 @@ function resolveToken(): string | undefined {
 	return token.length > 0 ? token : undefined;
 }
 
-function parseEvents(stdout: string): Record<string, unknown>[] {
+interface EventJournal {
+	events: Record<string, unknown>[];
+	malformed: boolean;
+}
+
+function parseEvents(stdout: string): EventJournal {
 	const events: Record<string, unknown>[] = [];
+	let malformed = false;
 	for (const line of stdout.split("\n")) {
-		if (line.trim().length === 0) continue;
+		if (!line.trimStart().startsWith("{")) continue; // omp may write a plain diagnostic line.
 		try {
-			const parsed = JSON.parse(line) as unknown;
-			const record = asRecord(parsed);
-			if (record !== undefined) events.push(record);
+			const record = asRecord(JSON.parse(line));
+			if (record !== undefined && typeof record["type"] === "string") events.push(record);
+			else malformed = true;
 		} catch {
-			// omp may write a plain diagnostic line; keep it out of the event stream.
+			malformed = true;
 		}
 	}
-	return events;
+	return { events, malformed };
+}
+
+function completeJournal(parsed: EventJournal, expected: number): boolean {
+	const terminal = parsed.events.at(-1);
+	return !parsed.malformed && parsed.events.length === expected &&
+		parsed.events[0]?.["type"] === "session" && terminal?.["type"] === "agent_end" && terminal["isTerminal"] !== false;
+}
+
+function observedModels(events: Record<string, unknown>[]): string[] {
+	const models = new Set<string>();
+	const add = (value: unknown) => {
+		const message = asRecord(value);
+		const model = message?.["model"];
+		const provider = message?.["provider"];
+		const stop = message?.["stopReason"];
+		if (message?.["role"] === "assistant" && typeof model === "string" && typeof provider === "string" &&
+			typeof stop === "string" && stop !== "error" && stop !== "aborted") {
+			models.add(`${provider}/${model}`);
+		}
+	};
+	for (const event of events) {
+		if (event["type"] === "turn_end") add(event["message"]);
+		if (event["type"] === "agent_end" && Array.isArray(event["messages"])) {
+			for (const message of event["messages"]) add(message);
+		}
+	}
+	return [...models];
 }
 
 function detectDelivery(events: Record<string, unknown>[]): { delivered: boolean; detail: Record<string, unknown> } {
@@ -463,39 +603,107 @@ function detectDelivery(events: Record<string, unknown>[]): { delivered: boolean
 	};
 }
 
-function summarizeToolCalls(events: Record<string, unknown>[]): Record<string, unknown> {
+export function summarizeToolCalls(events: Record<string, unknown>[]): Record<string, unknown> {
 	const counts: Record<string, number> = {};
 	const failures: Record<string, number> = {};
 	const sequence: string[] = [];
-	const byId = new Map<string, string>();
+	const diagnostics: Record<string, number> = {};
+	const dispatches = { direct: 0, xdev: 0, mounted: 0 };
+	let diagnosticFailures = 0;
+	const attempts = {
+		rejected: {} as Record<string, number>,
+		unverified: {} as Record<string, number>,
+		evalWithoutReceipt: {} as Record<string, number>,
+	};
+	const pending = new Map<string, { tool: string; args: Record<string, unknown> | undefined }>();
+	const increment = (record: Record<string, number>, name: string) => { record[name] = (record[name] ?? 0) + 1; };
+	const dispatch = (name: string, route: keyof typeof dispatches, failed: boolean) => {
+		dispatches[route] += 1;
+		if (failed) diagnosticFailures += 1;
+		increment(diagnostics, name);
+		increment(counts, name);
+		sequence.push(name);
+		if (failed) increment(failures, name);
+	};
+	const candidate = (tool: string, args: Record<string, unknown> | undefined) => {
+		const path = args?.["path"];
+		const command = args?.["command"];
+		if (tool.startsWith("jev_")) return tool;
+		if (tool === "write" && typeof path === "string") return /^xd:\/\/(jev_[a-z0-9_]+)$/.exec(path)?.[1];
+		if (tool === "bash" && typeof command === "string" && !/^\s*jev_[a-z0-9_]+\s+(?:--help|-h)\s*$/.test(command)) {
+			return /^\s*(jev_[a-z0-9_]+)(?:\s|$)/.exec(command)?.[1];
+		}
+	};
 	for (const event of events) {
+		const id = event["toolCallId"];
+		const tool = event["toolName"];
+		if (typeof id !== "string" || typeof tool !== "string") continue;
 		if (event["type"] === "tool_execution_start") {
-			const raw = String(event["toolName"] ?? "tool");
-			const args = asRecord(event["args"]);
-			const path = typeof args?.["path"] === "string" ? args["path"] : undefined;
-			const logical = path?.startsWith("xd://") === true ? path.slice("xd://".length) : raw;
-			counts[logical] = (counts[logical] ?? 0) + 1;
-			sequence.push(logical);
-			const id = String(event["toolCallId"] ?? `${logical}-${sequence.length}`);
-			byId.set(id, logical);
-		} else if (event["type"] === "tool_execution_end") {
-			const id = String(event["toolCallId"] ?? "");
-			const logical = byId.get(id);
-			if (logical === undefined) continue;
-			const result = asRecord(event["result"]);
-			if (event["isError"] === true || result?.["isError"] === true) failures[logical] = (failures[logical] ?? 0) + 1;
+			pending.set(id, { tool, args: asRecord(event["args"]) });
+			if (!tool.startsWith("jev_")) {
+				increment(counts, tool);
+				sequence.push(tool);
+			}
+			continue;
+		}
+		if (event["type"] !== "tool_execution_end") continue;
+		const start = pending.get(id);
+		if (start?.tool !== tool) continue;
+		pending.delete(id);
+		const result = asRecord(event["result"]);
+		const details = asRecord(result?.["details"]);
+		const failed = event["isError"] === true || result?.["isError"] === true;
+		if (failed && !tool.startsWith("jev_")) increment(failures, tool);
+		const attempted = candidate(tool, start.args);
+		const xdev = normalizeHostEvent({ ...event, args: start.args });
+		if (xdev.toolName !== undefined && xdev.toolName !== tool && attempted === xdev.toolName) {
+			dispatch(xdev.toolName, "xdev", failed);
+		} else if (tool.startsWith("jev_") && result !== undefined && (!failed || Object.keys(details ?? {}).length > 0)) {
+			dispatch(tool, "direct", failed);
+		} else if (tool === "bash") {
+			let matchedAttempt = false;
+			for (const mounted of mountedJevToolEvents(event)) {
+				dispatch(mounted.toolName, "mounted", mounted.isError === true);
+				if (attempted === mounted.toolName) matchedAttempt = true;
+			}
+			if (attempted !== undefined && !matchedAttempt) increment(attempts[failed ? "rejected" : "unverified"], attempted);
+		} else if (tool === "eval") {
+			// A cell/status event names an operation but does not contain its native dispatch receipt.
+			const names = new Set<string>();
+			const cells = details?.["cells"];
+			if (Array.isArray(cells)) for (const cell of cells) {
+				const status = asRecord(cell)?.["statusEvents"];
+				if (!Array.isArray(status)) continue;
+				for (const entry of status) {
+					const name = asRecord(entry)?.["op"];
+					if (typeof name === "string" && /^jev_[a-z0-9_]+$/.test(name)) names.add(name);
+				}
+			}
+			const code = start.args?.["code"];
+			const name = typeof code === "string" ? /^\s*(?:await\s+)?tool\.(jev_[a-z0-9_]+)\s*\(/.exec(code)?.[1] : undefined;
+			if (name !== undefined) names.add(name);
+			for (const entry of names) {
+				increment(attempts.unverified, entry);
+				increment(attempts.evalWithoutReceipt, entry);
+			}
+		} else if (attempted !== undefined) {
+			increment(attempts[failed ? "rejected" : "unverified"], attempted);
 		}
 	}
-	const diagnostics = Object.keys(counts).filter(name => name.startsWith("jev_"));
-	const diagnosticCalls = diagnostics.reduce((sum, name) => sum + (counts[name] ?? 0), 0);
-	const diagnosticFailures = diagnostics.reduce((sum, name) => sum + (failures[name] ?? 0), 0);
+	for (const { tool, args } of pending.values()) {
+		const attempted = candidate(tool, args);
+		if (attempted !== undefined) increment(attempts.unverified, attempted);
+	}
+	const diagnosticCalls = Object.values(dispatches).reduce((sum, count) => sum + count, 0);
 	return {
 		counts,
 		failures,
 		sequence,
 		diagnosticCalls,
 		diagnosticFailures,
-		diagnostics: Object.fromEntries(diagnostics.map(name => [name, counts[name]])),
+		diagnostics,
+		dispatches,
+		attempts,
 	};
 }
 
@@ -565,17 +773,22 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		clearTimeout(timer);
 	}
 	const elapsedMs = Date.now() - started;
-	const events = parseEvents(stdout);
+	const parsed = parseEvents(stdout);
+	const { events } = parsed;
+	const journal = redacted(stdout, token);
 	const delivery = detectDelivery(events);
 	const toolCalls = summarizeToolCalls(events);
-	const requirements = await task.verify(workspace);
+	const artifacts = join(runDir, "artifacts");
+	rmSync(artifacts, { recursive: true, force: true });
+	copyArtifacts(workspace, runDir);
+	const archivedDigest = artifactDigest(artifacts);
+	const requirements = await verifyArchivedArtifacts(task, artifacts);
 	const testRun = task.id === "slug" && existsSync(join(workspace, "tests", "slug.test.ts"))
 		? runBunTest(workspace, "tests/slug.test.ts")
 		: task.id === "ranges" && existsSync(join(workspace, "tests", "ranges.test.ts"))
 			? runBunTest(workspace, "tests/ranges.test.ts")
 			: undefined;
 	const workspaceFiles = workspacesFiles(workspace);
-	copyArtifacts(workspace, runDir);
 
 	const failureNotes: string[] = [];
 	if (timedOut) failureNotes.push(`killed after ${options.maxTime + 60}s wall guard`);
@@ -584,7 +797,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 	const providerErrors = Array.isArray(delivery.detail["providerErrors"]) ? delivery.detail["providerErrors"] as string[] : [];
 	if (providerErrors.length > 0) failureNotes.push(`${providerErrors.length} provider error event(s)`);
 
-	writeFileSync(join(runDir, "events.ndjson"), redacted(stdout, token), "utf8");
+	writeFileSync(join(runDir, "events.ndjson"), journal, "utf8");
 	writeFileSync(join(runDir, "stderr.txt"), redacted(stderr, token), "utf8");
 	writeFileSync(join(runDir, "test-output.txt"), redacted(testRun?.output ?? "", token), "utf8");
 
@@ -604,6 +817,12 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		timedOut,
 		elapsedMs,
 		eventCount: events.length,
+		eventDigest: sha256(journal),
+		observedModels: observedModels(events),
+		toolReplay: completeJournal(parsed, events.length) ? "verified" : "partial",
+		artifactDigest: archivedDigest,
+		deliverableEvidence: "verified",
+		verifierVersion: VERIFIER_VERSION,
 		delivered: delivery.delivered,
 		delivery: delivery.detail,
 		toolCalls,
@@ -623,15 +842,17 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 
 /* --------------------------------------------------------------- summary */
 
-function summarizeResults(results: RunResult[], meta: Record<string, unknown>): Record<string, unknown> {
-	const byArm: Record<string, Record<string, unknown>> = {};
-	for (const arm of ["baseline", "candidate"] as const) {
-		const runs = results.filter(item => item.arm === arm);
-		if (runs.length === 0) continue;
+function summarizeArms(results: RunResult[]) {
+	const stats = (runs: RunResult[]) => {
 		const requirementsMet = runs.reduce((sum, item) => sum + item.requirementsMet, 0);
 		const requirementsTotal = runs.reduce((sum, item) => sum + item.requirementsTotal, 0);
-		const diagnosticCalls = runs.reduce((sum, item) => sum + Number(item.toolCalls["diagnosticCalls"] ?? 0), 0);
-		byArm[arm] = {
+		const verified = runs.filter(item => item.toolReplay === "verified");
+		const diagnosticCalls = verified.reduce((sum, item) => sum + Number(item.toolCalls["diagnosticCalls"]), 0);
+		const attemptTotal = (category: "rejected" | "unverified") => verified.reduce((total, item) => {
+			const counts = asRecord(asRecord(item.toolCalls["attempts"])?.[category]) ?? {};
+			return total + Object.values(counts).reduce<number>((sum, count) => sum + Number(count), 0);
+		}, 0);
+		return {
 			runs: runs.length,
 			delivered: runs.filter(item => item.delivered).length,
 			completed: runs.filter(item => item.delivered && !item.timedOut && item.exitCode === 0).length,
@@ -639,7 +860,10 @@ function summarizeResults(results: RunResult[], meta: Record<string, unknown>): 
 			requirementsMet,
 			requirementsTotal,
 			diagnosticCalls,
-			diagnosticCallsPerRun: runs.length === 0 ? 0 : diagnosticCalls / runs.length,
+			diagnosticCallsPerRun: verified.length > 0 ? diagnosticCalls / verified.length : null,
+			diagnosticVerifiedRuns: verified.length,
+			diagnosticRejectedAttempts: attemptTotal("rejected"),
+			diagnosticUnverifiedAttempts: attemptTotal("unverified"),
 			meanSeconds: runs.reduce((sum, item) => sum + item.elapsedMs, 0) / runs.length / 1_000,
 			providerErrors: runs.reduce((sum, item) => sum + item.providerErrors.length, 0),
 			failureNotes: runs.reduce((sum, item) => sum + (item.failureNotes?.length ?? 0), 0),
@@ -650,43 +874,151 @@ function summarizeResults(results: RunResult[], meta: Record<string, unknown>): 
 				}),
 			),
 		};
-	}
-	const byTask: Record<string, Record<string, unknown>> = {};
-	for (const task of [...new Set(results.map(item => item.task))]) {
-		byTask[task] = {};
-		for (const arm of ["baseline", "candidate"] as const) {
-			const runs = results.filter(item => item.arm === arm && item.task === task);
-			if (runs.length === 0) continue;
-			(byTask[task] as Record<string, unknown>)[arm] = {
-				runs: runs.length,
-				delivered: runs.filter(item => item.delivered).length,
-				requirementsMet: runs.reduce((sum, item) => sum + item.requirementsMet, 0),
-				requirementsTotal: runs.reduce((sum, item) => sum + item.requirementsTotal, 0),
-				meanSeconds: runs.reduce((sum, item) => sum + item.elapsedMs, 0) / runs.length / 1_000,
-				diagnosticCalls: runs.reduce((sum, item) => sum + Number(item.toolCalls["diagnosticCalls"] ?? 0), 0),
-			};
-		}
-	}
-	const comparison = byArm["baseline"] !== undefined && byArm["candidate"] !== undefined
-		? {
-			requirementsMetDelta: Number(byArm["candidate"]["requirementsMet"]) - Number(byArm["baseline"]["requirementsMet"]),
-			requirementsTotalDelta: Number(byArm["candidate"]["requirementsTotal"]) - Number(byArm["baseline"]["requirementsTotal"]),
-			deliveredDelta: Number(byArm["candidate"]["delivered"]) - Number(byArm["baseline"]["delivered"]),
-			meanSecondsDelta: Number(byArm["candidate"]["meanSeconds"]) - Number(byArm["baseline"]["meanSeconds"]),
-			diagnosticCallsDelta: Number(byArm["candidate"]["diagnosticCalls"]) - Number(byArm["baseline"]["diagnosticCalls"]),
-		}
-		: undefined;
-	return { ...meta, comparison, runs: results, byArm, byTask };
+	};
+	const baseline = results.filter(run => run.arm === "baseline");
+	const candidate = results.filter(run => run.arm === "candidate");
+	return {
+		...(baseline.length > 0 ? { baseline: stats(baseline) } : {}),
+		...(candidate.length > 0 ? { candidate: stats(candidate) } : {}),
+	};
 }
 
-function loadResults(root: string): RunResult[] {
+function summarizeResults(results: RunResult[], meta: Record<string, unknown>): Record<string, unknown> {
+	const excluded = new Map<string, string>();
+	const slots = new Map<string, RunResult[]>();
+	for (const run of results) {
+		if (run.deliverableEvidence !== "verified") {
+			excluded.set(run.runId, `deliverables: ${run.deliverableEvidence ?? "not verified"}`);
+			continue;
+		}
+		if (!/^[a-f0-9]{64}$/.test(run.extensionFingerprint) || !run.promptDigest || !run.model || !run.thinking ||
+			!Number.isFinite(run.maxTimeSeconds) || run.maxTimeSeconds <= 0 ||
+			!Number.isInteger(run.repeat) || run.repeat < 1) {
+			excluded.set(run.runId, "missing or invalid match metadata");
+			continue;
+		}
+		if (run.toolReplay !== "verified") {
+			excluded.set(run.runId, `native event journal: ${run.toolReplay ?? "not verified"}`);
+			continue;
+		}
+		if (run.observedModels?.length !== 1) {
+			excluded.set(run.runId, run.observedModels?.length ? "multiple models observed" : "no completed model turn");
+			continue;
+		}
+		const key = JSON.stringify([run.task, run.promptDigest, run.repeat, run.model, run.observedModels[0], run.thinking, run.maxTimeSeconds]);
+		const group = slots.get(key) ?? [];
+		group.push(run);
+		slots.set(key, group);
+	}
+	const revisionPairs = new Map<string, RunResult[]>();
+	for (const group of slots.values()) {
+		const baseline = group.find(run => run.arm === "baseline");
+		const candidate = group.find(run => run.arm === "candidate");
+		if (group.length !== 2 || baseline === undefined || candidate === undefined) {
+			for (const run of group) excluded.set(run.runId, "no unique run in the opposite arm with matching task, repeat, model, thinking and time budget");
+			continue;
+		}
+		if (baseline.extensionFingerprint === candidate.extensionFingerprint) {
+			for (const run of group) excluded.set(run.runId, "identical extension revisions");
+			continue;
+		}
+		const key = JSON.stringify([baseline.model, baseline.observedModels, baseline.thinking, baseline.maxTimeSeconds,
+			baseline.extensionFingerprint, candidate.extensionFingerprint]);
+		const included = revisionPairs.get(key) ?? [];
+		included.push(baseline, candidate);
+		revisionPairs.set(key, included);
+	}
+	const cohorts = [];
+	for (const included of revisionPairs.values()) {
+		const byArm = summarizeArms(included);
+		const { baseline, candidate } = byArm;
+		const baselineRun = included.find(run => run.arm === "baseline");
+		const candidateRun = included.find(run => run.arm === "candidate");
+		if (baseline === undefined || candidate === undefined || baselineRun === undefined || candidateRun === undefined) continue;
+		const { model, thinking, maxTimeSeconds, extensionFingerprint: baselineFingerprint } = baselineRun;
+		cohorts.push({
+			model, thinking, maxTimeSeconds, baselineFingerprint,
+			repeats: [...new Set(included.map(run => run.repeat))].sort((a, b) => a - b),
+			observedModel: baselineRun.observedModels?.[0],
+			extensions: {
+				baseline: { path: baselineRun.extension, digest: baselineFingerprint },
+				candidate: { path: candidateRun.extension, digest: candidateRun.extensionFingerprint },
+			},
+			includedRuns: included.map(run => run.runId),
+			comparison: {
+				pairs: baseline.runs,
+				requirementsMetDelta: candidate.requirementsMet - baseline.requirementsMet,
+				requirementsTotalDelta: candidate.requirementsTotal - baseline.requirementsTotal,
+				deliveredDelta: candidate.delivered - baseline.delivered,
+				meanSecondsDelta: candidate.meanSeconds - baseline.meanSeconds,
+				diagnosticCallsDelta: baseline.diagnosticUnverifiedAttempts === 0 && candidate.diagnosticUnverifiedAttempts === 0
+					? candidate.diagnosticCalls - baseline.diagnosticCalls : null,
+			},
+			byArm,
+			byTask: Object.fromEntries([...new Set(included.map(run => run.task))].map(task =>
+				[task, summarizeArms(included.filter(run => run.task === task))])),
+		});
+	}
+	return {
+		...meta,
+		...(cohorts.length === 1 ? cohorts[0] : {}),
+		cohorts,
+		runs: results,
+		excludedRuns: Object.fromEntries(excluded),
+		observedByArm: summarizeArms(results),
+	};
+}
+
+async function loadResults(root: string, verifyArtifacts = false): Promise<RunResult[]> {
 	const runsDir = join(root, "runs");
 	if (!existsSync(runsDir)) return [];
 	const results: RunResult[] = [];
 	for (const name of readdirSync(runsDir).sort()) {
-		const path = join(runsDir, name, "result.json");
+		const runDir = join(runsDir, name);
+		const path = join(runDir, "result.json");
 		if (!existsSync(path)) continue;
-		results.push(JSON.parse(readFileSync(path, "utf8")) as RunResult);
+		const result = JSON.parse(readFileSync(path, "utf8")) as RunResult;
+		const journalPath = join(runDir, "events.ndjson");
+		if (!existsSync(journalPath)) {
+			result.toolReplay = "missing";
+		} else {
+			const journal = readFileSync(journalPath, "utf8");
+			const parsed = parseEvents(journal);
+			const complete = completeJournal(parsed, result.eventCount) &&
+				(result.eventDigest === undefined || result.eventDigest === sha256(journal));
+			result.toolReplay = complete ? "verified" : "partial";
+			if (complete) {
+				result.toolCalls = summarizeToolCalls(parsed.events);
+				result.observedModels = observedModels(parsed.events);
+			}
+		}
+		const task = TASKS.find(spec => spec.id === result.task);
+		const prompt = join(runDir, "prompt.txt");
+		result.promptDigest = existsSync(prompt) ? sha256(readFileSync(prompt)) : undefined;
+		const artifacts = join(runDir, "artifacts");
+		const archivedDigest = artifactDigest(artifacts);
+		result.deliverableEvidence = task !== undefined && result.verifierVersion === VERIFIER_VERSION &&
+			archivedDigest !== undefined && result.artifactDigest === archivedDigest &&
+			task.requirements.every((req, i) => result.requirements[i]?.id === req.id &&
+				result.requirements[i]?.text === req.text && typeof result.requirements[i]?.pass === "boolean") &&
+			result.requirements.length === task.requirements.length ? "verified" : "legacy";
+		if (result.deliverableEvidence === "verified") {
+			result.requirementsMet = result.requirements.filter(item => item.pass).length;
+			result.requirementsTotal = result.requirements.length;
+		}
+		if (verifyArtifacts) {
+			if (task === undefined || !existsSync(artifacts) || !statSync(artifacts).isDirectory()) {
+				result.deliverableEvidence = "missing-artifacts";
+			} else {
+				result.requirements = await verifyArchivedArtifacts(task, artifacts);
+				result.requirementsMet = result.requirements.filter(item => item.pass).length;
+				result.requirementsTotal = result.requirements.length;
+				result.deliverableEvidence = "verified";
+				result.artifactDigest = archivedDigest;
+				result.verifierVersion = VERIFIER_VERSION;
+			}
+		}
+		results.push(result);
 	}
 	return results;
 }
@@ -694,32 +1026,13 @@ function loadResults(root: string): RunResult[] {
 async function main(): Promise<void> {
 	const options = parseOptions(Bun.argv.slice(2));
 	if (options.summarize !== undefined) {
-		const results = loadResults(options.summarize);
+		const results = await loadResults(options.summarize, options.verifyArtifacts);
 		if (results.length === 0) fail(`no runs under ${options.summarize}`);
-		const manifests = ["manifest-baseline.json", "manifest-candidate.json"]
-			.map(name => join(options.summarize, name))
-			.filter(path => existsSync(path))
-			.map(path => JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>);
-		const mergedExtensions: Record<string, unknown> = {};
-		for (const manifest of manifests) {
-			for (const [arm, value] of Object.entries(asRecord(manifest["extensions"]) ?? {})) mergedExtensions[arm] = value;
-		}
-		const first: Record<string, unknown> = manifests[0] ?? {};
-		const baselineExtension = asRecord(mergedExtensions["baseline"]);
 		const summary = summarizeResults(results, {
-			mode: "summarize",
-			generatedAt: new Date().toISOString(),
-			source: options.summarize,
-			model: first["model"],
-			thinking: first["thinking"],
-			maxTimeSeconds: first["maxTimeSeconds"],
-			repeats: first["repeats"],
-			extensions: mergedExtensions,
-			baselineFingerprint: baselineExtension?.["digest"],
-			protocol: first["protocol"],
+			mode: "summarize", generatedAt: new Date().toISOString(), source: options.summarize,
 		});
 		writeJson(join(options.summarize, "summary.json"), summary);
-		console.log(JSON.stringify(summary.byArm, null, 2));
+		console.log(JSON.stringify({ byArm: summary.byArm, cohorts: summary.cohorts, observedByArm: summary.observedByArm, excludedRuns: summary.excludedRuns }, null, 2));
 		return;
 	}
 	const arms: Arm[] = options.arm === "both" ? ["baseline", "candidate"] : [options.arm];
@@ -766,7 +1079,6 @@ async function main(): Promise<void> {
 		return;
 	}
 
-	const results: RunResult[] = [];
 	for (const task of tasks) {
 		for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
 			const order: Arm[] = repeat % 2 === 1 ? arms : [...arms].reverse();
@@ -775,15 +1087,14 @@ async function main(): Promise<void> {
 				if (extension === undefined) fail(`no extension registered for arm ${arm}`);
 				console.log(`[${arm}] ${task.id} repeat ${repeat} started`);
 				const result = await runOne(task, arm, repeat, extension, options, token, options.out);
-				results.push(result);
 				console.log(`[${arm}] ${task.id} repeat ${repeat}: exit=${result.exitCode} delivered=${result.delivered} requirements=${result.requirementsMet}/${result.requirementsTotal} seconds=${(result.elapsedMs / 1000).toFixed(1)} diagnostics=${Number(result.toolCalls["diagnosticCalls"] ?? 0)}`);
 			}
 		}
 	}
-	const summary = summarizeResults(loadResults(options.out), meta);
+	const summary = summarizeResults(await loadResults(options.out), { mode: meta.mode, generatedAt: meta.generatedAt });
 	writeJson(join(options.out, "summary.json"), summary);
 	console.log(`\nResults: ${options.out}`);
-	console.log(JSON.stringify(summary.byArm, null, 2));
+	console.log(JSON.stringify({ byArm: summary.byArm, cohorts: summary.cohorts, observedByArm: summary.observedByArm, excludedRuns: summary.excludedRuns }, null, 2));
 }
 
 if (import.meta.main) await main();

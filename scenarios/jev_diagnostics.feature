@@ -132,7 +132,7 @@ Feature: Jev records diagnostic coverage and never decides execution or completi
     Given a submission was judged and its material was recorded
     When the executor resubmits byte-identical material at the same binding
     Then no additional judge request is made
-    And the earlier result is returned as the recorded diagnostic
+    And the original inconclusive result remains the current diagnostic
     And neither repetition nor an attempt count becomes permission or an approval
 
   # FR-31, FR-72; implementation src/gates.ts isConsequentialMutation

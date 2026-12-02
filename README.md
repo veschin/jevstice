@@ -20,7 +20,7 @@
   <img alt="Bun 1.1 or newer" src="https://img.shields.io/badge/Bun-1.1%2B-black">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-2ea44f"></a>
   <img alt="OMP extension" src="https://img.shields.io/badge/OMP-extension-6f42c1">
-  <img alt="Package version 2.4.0" src="https://img.shields.io/badge/version-2.4.0-e05d44">
+  <img alt="Package version 2.4.1" src="https://img.shields.io/badge/version-2.4.1-e05d44">
 </p>
 
 Jevstice connects [oh-my-pi](https://github.com/can1357/oh-my-pi) to Jev (`jev-latest`, TypeSafe API), a typed decision judge. The executor submits the decisions it can see - requirements, plans, search candidates, acceptance claims and single uncertain choices - and receives a typed verdict.
@@ -106,6 +106,14 @@ OMP. In OMP 19.1, run `<tool> --help` in `bash` for Jev commands, then pass the 
 | `jev_todo` | Which tasks serve the plan, which checks would catch the wrong result, and what work is ready to resume? |
 
 `jev_consult` accepts only `mode: "choice"`, `mode: "score"` or `mode: "boolean"`. Every mode answers one question and grants no approval, permission or execution authority. The former `mode: "recovery"` and its `repair`/`resolve` phases are gone: a diagnosis never authorizes or blocks an effect.
+
+Give the decisive evidence and read the diagnostic status before applying a label or score. OMP
+also sends task and plan context, so a short `context` does not isolate a consultation. An
+inconclusive result leaves the decision open; recheck only when evidence or scope changes.
+For outcome acceptance, a background verification that spans an observed source edit does not
+count as evidence for the edited code. Verify the current version; the earlier job still settles
+normally and does not block ordinary work.
+An active outcome check appears as pending in `/jev-status` and `jev_context`; it is not a verdict.
 
 ### Optional issue and TODO workflows
 

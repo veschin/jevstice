@@ -954,10 +954,38 @@ describe("automatic evidence-based acceptance", () => {
 				] } }],
 				overall: { status: "approved", cleanup: { recommendations: [expect.any(Object), expect.any(Object)] } },
 			});
-			const messages = await pi.emit("context", { messages: [] }, ctx);
-			expect(JSON.stringify(messages)).toContain("src/a.ts");
+			const [messages] = await pi.emit("context", { messages: [
+				{ role: "custom", customType: "jev.acceptance", display: true, content: "Owner-only acceptance record" },
+			] }, ctx);
+			expect(messages).toMatchObject({ messages: [
+				{ customType: "jev.feedback", content: expect.stringContaining("src/a.ts"), display: false },
+			] });
 			pi.callCommand("jev-status", "", ctx);
 			expect(await until(() => lastMessage(pi, "jev.status")?.includes("collect") === true, 500)).toBe(true);
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("an integrated defect label below the citation floor does not instruct a redundant verification", async () => {
+		const { pi } = controllerFor({
+			needs_development: NEEDS_DEVELOPMENT, ...PLAN_APPROVED,
+			task_definition: { label: "checkable" }, task_review: { label: "observed" }, task_basis: { label: "evidence_1" },
+			integration: { label: "deviates", confidence: 0.99 },
+			integration_basis: { label: "evidence_1", confidence: 0.56 },
+		});
+		const cwd = await fakeArtifacts({ "x-plan.md": PLAN_BODY });
+		const ctx = fakeCtx({ artifactsDir: cwd });
+		try {
+			await planned(pi, ctx);
+			await pi.emit("tool_result", toolResultEvent("bash", { command: "bun test integration.test.ts" },
+				"FAIL: combined result exceeded its limit"), ctx);
+			const result = await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx);
+			expect(toolDetails(result)).toMatchObject({
+				approved: false, tasks: [{ status: "approved" }],
+				overall: { status: "inconclusive", reason: expect.stringContaining("Review the existing evidence") },
+			});
+			expect(toolText(result)).not.toContain("Run an integrated verification");
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
 		}

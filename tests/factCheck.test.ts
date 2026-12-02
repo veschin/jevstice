@@ -96,6 +96,170 @@ test("fact-check sources survive a continuation, not an unrelated objective", as
 	expect((await verify())["claims"]).toMatchObject([{ verdict: "unverified_excerpt" }]);
 });
 
+test.each(["failed batch", "path list", "write after trailing raw selector"])("fact-check invalidates only local source aliases affected by %s", async mode => {
+	const judge = answeringJudge({
+		coverage: { label: "complete" }, objective: { label: "answered" },
+		fact_0: { label: "supported" }, fact_1: { label: "supported" }, relevance_0: { label: "relevant" },
+		relevance_1: { label: "relevant" }, section_0: { label: "relevant" }, section_1: { label: "relevant" },
+	});
+	const { pi, ctx } = await start(request, judge.judge);
+	const alias = mode === "write after trailing raw selector" ? `${source}:1-4:raw` : `${source}:raw:1-4`;
+	const clean = "trial/roof.txt";
+	await pi.emit("tool_result", toolResultEvent("read", { path: alias }, excerpt), ctx);
+	await pi.emit("tool_result", toolResultEvent("read", { path: clean }, "The greenhouse roof is green."), ctx);
+	const verify = () => pi.callTool("jev_fact_check", { ...params, claims: [
+		{ ...params.claims[0], evidence: [{ source: alias, quote: excerpt }] },
+		{ ...params.claims[1], evidence: [{ source: clean, quote: "The greenhouse roof is green." }] },
+	] }, ctx).then(toolDetails);
+	expect((await verify())["claims"]).toMatchObject([{ verdict: "supported" }, { verdict: "supported" }]);
+	if (mode === "failed batch") {
+		await pi.emit("tool_result", toolResultEvent("edit", { input: "*** Begin Patch\n[./trial/config.txt#1234]\nPUT 1.=1:\n+valve_profile=elm\n[trial/crop.txt#5678]\nREM\n*** End Patch" },
+			"Updated config.txt; could not remove crop.txt", true), ctx);
+	} else if (mode === "write after trailing raw selector") {
+		await pi.emit("tool_result", toolResultEvent("write", { path: source, content: "valve_profile=elm" }, "Updated config.txt"), ctx);
+	} else {
+		await pi.emit("tool_result", toolResultEvent("ast_edit", { paths: ["./trial/config.txt", "trial/crop.txt"] }, "Updated two files"), ctx);
+	}
+	expect((await verify())["claims"]).toMatchObject([{ verdict: "unverified_excerpt" }, { verdict: "supported" }]);
+});
+
+test.each(["affected edit", "unrelated edit", "newer read", "new objective", "new diagnostic mode"])(
+	"fact-check binds a delayed read to its file and task (%s)", async mode => {
+		const judge = answeringJudge({
+			coverage: { label: "complete" }, objective: { label: "answered" },
+			fact_0: { label: "supported" }, relevance_0: { label: "relevant" }, section_0: { label: "relevant" },
+		});
+		const { pi, ctx } = await start(request, judge.judge);
+		const path = `${source}:raw:1-4`;
+		const read = (toolCallId: string, text: string) => ({
+			...asRecord(toolResultEvent("read", { path }, text)), toolCallId,
+		});
+		const old = read("old-read", excerpt);
+		await pi.emit("tool_call", { ...old, type: "tool_call" }, ctx);
+		if (mode === "newer read") {
+			const fresh = read("new-read", "valve_profile=elm");
+			await pi.emit("tool_call", { ...fresh, type: "tool_call" }, ctx);
+			await pi.emit("tool_result", fresh, ctx);
+		} else if (mode === "new objective") {
+			await pi.emit("before_agent_start", { reason: "prompt", prompt: "Check a different trial." }, ctx);
+		} else if (mode === "new diagnostic mode") {
+			pi.callCommand("jev", "off", ctx);
+			pi.callCommand("jev", "on", ctx);
+			await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+		} else {
+			const changed = mode === "affected edit" ? `./${source}` : "trial/roof.txt";
+			await pi.emit("tool_result", toolResultEvent("write", { path: changed, content: "Updated" }, "Wrote file"), ctx);
+		}
+		await pi.emit("tool_result", old, ctx);
+		const claim = { ...params.claims[0], evidence: [{ source: path, quote: excerpt }] };
+		const verify = () => pi.callTool("jev_fact_check", { artifact: claim.quote, claims: [claim] }, ctx).then(toolDetails);
+		expect((await verify())["claims"]).toMatchObject([
+			{ verdict: mode === "unrelated edit" ? "supported" : "unverified_excerpt" },
+		]);
+		const confirmed = read("confirmed-read", excerpt);
+		await pi.emit("tool_call", { ...confirmed, type: "tool_call" }, ctx);
+		await pi.emit("tool_result", confirmed, ctx);
+		expect((await verify())["claims"]).toMatchObject([{ verdict: "supported" }]);
+	},
+);
+
+test.each(["empty read", "failed read", "empty Bash output", "failed Bash command", "empty background Bash", "failed background Bash", "late mutation from prior mode"])(
+	"fact-check expires an earlier quote after %s", async event => {
+		const judge = answeringJudge({
+			coverage: { label: "complete" }, objective: { label: "answered" },
+			fact_0: { label: "supported" }, relevance_0: { label: "relevant" }, section_0: { label: "relevant" },
+		});
+		const { pi, ctx } = await start(request, judge.judge);
+		const bash = event.includes("Bash");
+		const locator = bash ? `cat ${source}` : source;
+		const nativeRead = (text: string, isError = false) => pi.emit("tool_result", toolResultEvent(
+			bash ? "bash" : "read", bash ? { command: locator } : { path: locator }, text, isError,
+		), ctx);
+		const oldCommand = {
+			...asRecord(toolResultEvent("bash", { command: "update-trial" }, "Trial updated")), toolCallId: "old-writer",
+		};
+		if (event === "late mutation from prior mode") {
+			await pi.emit("tool_call", { ...oldCommand, type: "tool_call" }, ctx);
+			pi.callCommand("jev", "off", ctx);
+			pi.callCommand("jev", "on", ctx);
+			await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+		}
+		await nativeRead(excerpt);
+		const claim = { ...params.claims[0], evidence: [{ source: locator, quote: excerpt }] };
+		const verify = () => pi.callTool("jev_fact_check", { artifact: claim.quote, claims: [claim] }, ctx).then(toolDetails);
+		const previous = await verify();
+		expect(previous["claims"]).toMatchObject([{ verdict: "supported" }]);
+		if (event === "late mutation from prior mode") await pi.emit("tool_result", oldCommand, ctx);
+		else if (event.includes("background")) {
+			await pi.emit("tool_result", {
+				...asRecord(toolResultEvent("bash", { command: locator }, "Started")),
+				details: { async: { jobId: "fresh-source", state: "running", type: "bash" } },
+			}, ctx);
+			const job = event.startsWith("failed") ? { status: "failed", errorText: "Source is no longer available" }
+				: { status: "completed", resultText: "" };
+			await pi.emit("context", { messages: [{
+				role: "custom", customType: "async-result", timestamp: Date.now() + 100,
+				details: { jobs: [{ jobId: "fresh-source", type: "bash", ...job }] },
+			}] }, ctx);
+		} else if (event.startsWith("failed")) await nativeRead("Source is no longer available", true);
+		else await nativeRead("");
+		const historical = toolDetails(await pi.callTool("jev_context", { action: "result", sourceId: previous["resultId"] }, ctx));
+		expect(historical["result"]).toMatchObject({ applicability: "historical" });
+		expect((await verify())["claims"]).toMatchObject([{ verdict: "unverified_excerpt" }]);
+	},
+);
+
+test.each([
+	["foreground", "completed"],
+	["background", "completed"],
+	["foreground", "failed"],
+	["late launch receipt", "completed"],
+	["late foreground result", "completed"],
+	["unrelated", "completed"],
+])("fact-check preserves newer %s evidence after a late %s job", async (mode, status) => {
+	const judge = answeringJudge({
+		coverage: { label: "complete" }, objective: { label: "answered" },
+		fact_0: { label: "supported" }, relevance_0: { label: "relevant" }, section_0: { label: "relevant" },
+	});
+	const { pi, ctx } = await start(request, judge.judge);
+	const command = `cat ${source}`;
+	const recent = "valve_profile=elm";
+	const running = (jobId: string) => ({
+		...asRecord(toolResultEvent("bash", { command, async: true }, "Started")),
+		toolCallId: jobId,
+		details: { async: { jobId, state: "running", type: "bash" } },
+	});
+	const launch = (jobId: string) => pi.emit("tool_result", running(jobId), ctx);
+	const settle = (jobId: string, resultText: string, jobStatus = "completed") => pi.emit("context", {
+		messages: [{ role: "custom", customType: "async-result", timestamp: Date.now() + 100,
+			details: { jobs: [{ jobId, type: "bash", status: jobStatus, resultText }] } }],
+	}, ctx);
+	const reordered = mode.startsWith("late ");
+	const old = mode === "late foreground result"
+		? { ...asRecord(toolResultEvent("bash", { command }, excerpt)), toolCallId: "old-command" }
+		: running("old-command");
+	if (reordered) await pi.emit("tool_call", { ...old, type: "tool_call" }, ctx);
+	else await launch("old-command");
+	if (mode === "background") {
+		await launch("new-command");
+		await settle("new-command", recent);
+	} else {
+		const newer = { ...asRecord(toolResultEvent("bash", {
+			command: mode === "unrelated" ? "cat trial/roof.txt" : command,
+		}, recent)), toolCallId: "new-command" };
+		if (reordered) await pi.emit("tool_call", { ...newer, type: "tool_call" }, ctx);
+		await pi.emit("tool_result", newer, ctx);
+	}
+	if (reordered) await pi.emit("tool_result", old, ctx);
+	await settle("old-command", excerpt, status);
+	const verify = (quote: string) => {
+		const claim = { ...params.claims[0], evidence: [{ source: command, quote }] };
+		return pi.callTool("jev_fact_check", { artifact: claim.quote, claims: [claim] }, ctx).then(toolDetails);
+	};
+	expect((await verify(mode === "unrelated" ? excerpt : recent))["claims"]).toMatchObject([{ verdict: "supported" }]);
+	expect((await verify(mode === "unrelated" ? recent : excerpt))["claims"]).toMatchObject([{ verdict: "unverified_excerpt" }]);
+});
+
 test("anti-slop consumes the same draft's unresolved fact instead of trusting the submitted source label", async () => {
 	const judge = answeringJudge({
 		coverage: { label: "complete" }, objective: { label: "answered" },

@@ -1028,11 +1028,13 @@ then("no additional judge request is made", value => {
 	expect(world.fake.calls.length).toBe(before);
 });
 
-then("the earlier result is returned as the recorded diagnostic", value => {
+then("the original inconclusive result remains the current diagnostic", async value => {
 	const world = setup(value);
-	const text = toolText(world.results["second"]);
-	expect(text).toContain("already judged");
-	expect(text).toContain("consult");
+	expect(toolDetails(world.results["second"])).toMatchObject({ repeated: true, skipped: true });
+	const original = toolDetails(world.results["first"])["resultId"];
+	expect((await observe(world))["results"]).toEqual(expect.arrayContaining([
+		expect.objectContaining({ id: original, applicability: "current", status: "inconclusive" }),
+	]));
 });
 
 then("neither repetition nor an attempt count becomes permission or an approval", async value => {

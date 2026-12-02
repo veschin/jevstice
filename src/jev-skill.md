@@ -55,7 +55,7 @@ A below-floor score or confidence is not approval. On a course check specificall
 - Every refusal records its finding with the exact submitted material and the returned result. Findings block no call, no stop and no completion, and no repair, resolution or owner override is required to continue.
 - Ask the owner only when a genuinely critical decision requires their consent. Continue independent safe work while awaiting their answer; a Jev finding alone never justifies a permission request.
 - Report a finding the moment it is relevant: name its class and its observable reason, and say what you will correct. Never present an unapproved diagnostic as approval.
-- Improve the work from the finding's actual material. Use a diagnostic `jev_consult` choice/score/boolean question when the cause is genuinely unknown; it answers one question and never clears a finding or authorizes an effect.
+- Use `jev_consult` only for a remaining decision that changes the next action. Use `boolean` for one proposition, `choice` for distinct alternatives, and `score` for one ordered criterion. Quote the decisive evidence, define what each answer would change, and account for the task history and plan that OMP also sends. Read status before label or number; an inconclusive review is not an instruction to repair the work.
 - A repeated submission of unchanged material costs no judge call. When you resubmit, change the material itself - the evidence it quotes, the width of its claim or the artifact bytes - not just the wording.
 - The owner may ask you to continue past any finding. That is the owner's decision under the host's permissions; disclose the finding as an open diagnostic rather than as a pass.
 

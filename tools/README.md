@@ -9,6 +9,25 @@ Both use the production judge and real OMP where indicated. Missing credentials,
 services and refusals are recorded as observed failures; they are never converted into skipped or
 passing results, and no run retries unchanged material to obtain a favorable answer.
 
+## 2.4.1 verification
+
+The commands below ran on the selected release diff applied to a clean 2.4.0 snapshot.
+Logs and replay output are under `/tmp/jevstice-2.4.1-klWCEl`.
+
+- `bun run typecheck` and deep Code Guard passed.
+- `JEV_TEST_NATIVE_BASELINE=1 bun test`: 1,031 passed, 0 failed, and 2 known scenarios remain pending.
+- `bun test tools/live-smoke.test.ts`: 18 passed.
+- `bun tools/native-diagnostics.ts` passed on OMP 19.4.1. The native session finished before
+  the judge replied, the no-key session wrote successfully, and the previous revision's
+  background result did not count as verification of the new one.
+- `bun tools/live-smoke.ts direct --scenario diagnostics` preserved negative and unavailable
+  verdicts while work and completion proceeded.
+- `bun tools/acceptance-baseline.ts --offline` and `--replay` passed: 11 outcome cases
+  replayed without interpretation disagreements.
+
+These runs used deterministic fixtures. They do not establish a new production judge result
+or full strict-autonomy acceptance.
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending
@@ -95,10 +114,64 @@ other cases retain the paragraph. No step grants publication permission.
 
 ## Issue 3: task and integrated acceptance
 
-Run `bun tools/acceptance-baseline.ts` with the configured TypeSafe key. The runner freezes six
-synthetic scenarios, writes the fixture code in isolated workspaces and records the Bun command,
-output and exit code where a check is specified. Each scenario contributes one final revision;
-the runner does not repeat attempts or select the best result. It reports non-runs separately.
+Run `bun tools/acceptance-baseline.ts --offline` to run the frozen synthetic controls without
+resolving a key. Run `bun tools/acceptance-baseline.ts --live --model jev-1.14.0` to collect
+synthetic TypeSafe request/response receipts and compare the SDK adapter with direct calls.
+Save stdout to a local JSON file. Run `bun tools/acceptance-baseline.ts --replay REPORT.json`
+to reinterpret a saved version 1 export without a provider, key resolver, or OMP process.
+The replay preserves captured verdicts, reports interpretation changes separately, and
+marks stages without a raw provider response as incomplete. No answer key is sent to Jev.
+The live run may incur charges.
+
+The expanded offline cohort sent no provider requests and had no local replay disagreements.
+The live SDK run with `jev-1.14.0` returned the expected answers for six consultation cases and
+the expected pass, defect and missing-evidence dispositions for three integrated cases.
+The SDK adapter and direct API both returned yes for the exact same captured request. Removing
+only `ownerMessages` in a separate probe also returned yes. This sample did not reproduce
+the historical MA discrepancy and does not justify a production context change.
+Local evidence: `/tmp/jev-controlled-offline.EIHuf7.json` and `/tmp/jev-controlled-live.LQLTgR.json`.
+
+Add `--native` after `--live` to run a synthetic consultation through a mounted command in a
+disposable OMP process and resubmit its exact SDK request directly. The OMP child receives no
+provider key. The 27-submission run with `jev-1.14.0` returned yes on both arms, with matching
+request digests and the same reported model identifier. The API did not return a separate model
+version. The run reproduced the integrated pass, defect and missing-evidence cases without
+local replay disagreements. Evidence: `/tmp/jev-controlled-native-live.yox4iA.json`.
+
+The mounted/direct wiring can also be tested without provider calls:
+`JEV_TEST_NATIVE_BASELINE=1 bun test tests/acceptanceBaseline.test.ts`.
+
+Run `bun tools/native-diagnostics.ts` for an independent OMP RPC probe with isolated profiles
+and no provider key. Two overlapping mounted calls retained distinct yes/no responses and
+current records; the judge dispatched them serially. An edit made a held consultation
+historical, but `/jev-status` did not invalidate a held outcome. Mounted `jev_context`
+reported both pending and settled outcomes. The session settled before the judge replied;
+revision A's late verifier did not count for B, and B's fresh verifier did. The production
+entry completed a write without a judge key.
+
+The expanded TypeSafe run used 38 submissions on synthetic data. The mounted and direct
+requests had matching digests and both answered yes; the API did not report a separate model
+version. The consultation evaluation matched 6/6 decisions and ordinary outcome matched 2/2.
+In the quota evaluation, the correct implementation passed; the faulty one was inconclusive:
+the judge selected a defect at 0.99 but its evidence citation scored 0.56, below the 0.60
+floor. Offline replay reproduced the statuses without a second provider call. Captured
+report: `/tmp/jev-audit-live.4Wl6GZ.json`.
+
+The JEV-08 archived comparison contains one `slug` task per arm with `openai-codex/gpt-6-luna`
+and the same 60-second limit. Both workspaces passed all five runner requirements. The
+candidate returned a final response; the baseline reached the deadline after producing
+working files. Both arms had two rejected Jev attempts; the candidate also had two eval
+operations without dispatch receipts. The diagnostic-call delta is unavailable. This pair
+does not attribute the completion difference to the changes.
+
+`bun tools/workflow-comparison.ts --summarize DIR` recomputes `DIR/summary.json` without running
+archived code. It retains earlier tool counts if the journal is missing or incomplete.
+Help, rejected attempts, and unverified dispatches are separate from receipt-backed calls.
+Only matched runs with a complete native journal and independently verified, unchanged
+deliverables enter a comparative cohort. `--verify-artifacts` reruns checks and mutation
+controls and binds the verdict to the deliverable bytes. Use it only on trusted archives.
+
+The following table is the historical six-case cohort, not the current expanded run.
 
 Observed with `jev-latest` on cohort `e2514aeb590f`:
 

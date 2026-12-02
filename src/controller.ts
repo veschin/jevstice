@@ -106,19 +106,28 @@ interface JevController {
 	register(pi: PiApi): void;
 }
 
-interface PendingEffect {
+interface ExecutionStart {
+	startedAt: number;
+	owner?: JevState;
+	task: string | undefined;
+	codeVersion: number;
+	bashCommand?: string;
+	superseded?: true;
+	read?: { locator: string; path?: string; scope?: EvidenceScope; superseded?: true };
+}
+
+interface PendingEffect extends ExecutionStart {
 	tool: string;
 	input: unknown;
-	startedAt: number;
-	owner: JevState;
 	consequential: boolean;
-	task: string | undefined;
 }
 
 interface Observations {
-	code: Map<string, Evidence>;
+	code: Map<ReadonlySet<string> | undefined, Evidence>;
 	execution: Map<string, Evidence & { observedAt: number }>;
+	spills?: Map<string, symbol>;
 	version: number;
+	codeVersion: number;
 }
 interface ResearchTurn {
 	scope: EvidenceScope;
@@ -243,6 +252,32 @@ function targetOf(input: unknown): string {
 	return "(unnamed target)";
 }
 
+const isFileEdit = (tool: string): boolean => tool === "write" || tool === "edit" || tool === "ast_edit";
+const isPublicLocator = (locator: string): boolean => /^https?:\/\//iu.test(locator);
+const localSourcePath = (locator: string): string => resolve(locator.replace(/:(?:raw|(?:raw:)?-?\d[\d,:+-]*(?::raw)?)$/u, ""));
+const readLocatorOf = (input: unknown): unknown => {
+	const args = asRecord(input);
+	return args?.["path"] ?? args?.["url"] ?? args?.["file_path"];
+};
+
+function editedPaths(tool: string, input: unknown): ReadonlySet<string> | undefined {
+	const args = asRecord(input);
+	const patch = args?.["input"];
+	const paths = new Set<string>();
+	const add = (path: unknown): void => {
+		if (typeof path === "string" && path.length > 0) paths.add(resolve(path));
+	};
+	if (tool === "edit" && typeof patch === "string") {
+		// The receipt need not name the resolved destination of a rename.
+		if (/^MV[ \t]/mu.test(patch)) return undefined;
+		for (const match of patch.matchAll(/^\[([^\]\r\n]+)#[A-F0-9]{4}\]$/gmu)) add(match[1]);
+	}
+	add(args?.["path"]);
+	add(args?.["file_path"]);
+	if (Array.isArray(args?.["paths"])) for (const path of args["paths"]) add(path);
+	return paths.size > 0 ? paths : undefined;
+}
+
 function excerptOf(content: unknown): string {
 	if (!Array.isArray(content)) return "";
 	for (const block of content) {
@@ -293,13 +328,15 @@ export function createJevController(deps: ControllerDeps): JevController {
 	const outcomeChecks = new WeakMap<JevState, { binding: string; result: ToolOutcome; automaticAt?: number }>();
 	const outcomeInFlight = new WeakMap<JevState, { binding: string; result: Promise<ToolOutcome> }>();
 	const settledTasks = new WeakSet<JevState>();
-	const modelFeedback = new WeakMap<JevState, { binding: string; content: string; timestamp: number }>();
+	const modelFeedback = new WeakMap<JevState, { binding: string; outcome: boolean; content: string; timestamp: number }>();
+	const executionStarts = new Map<string, Map<string, ExecutionStart>>();
 	const observedEvidence = new WeakMap<JevState, Observations>();
 	const researchTurns = new WeakMap<JevState, ResearchTurn>();
 	const diagnosticResults = new WeakMap<JevState, DiagnosticResults>();
 	const activeIssueDevelopment = new WeakSet<JevState>();
 	const pendingEffects = new Map<string, Map<string, PendingEffect>>();
 	const objectiveOf = (state: JevState): string | undefined => state.task?.fingerprint ?? state.request?.text;
+	const executionTaskOf = (state: JevState): string | undefined => state.task?.request ?? state.request?.text.trim();
 	const bindingOf = (state: JevState): string => JSON.stringify([
 		objectiveOf(state), state.request?.text, state.ownerMessages.length, state.revision,
 		state.plan?.planUrl, state.plan?.planDigest, state.requirementsApproval?.items,
@@ -329,32 +366,67 @@ export function createJevController(deps: ControllerDeps): JevController {
 	};
 	const observeSource = (state: JevState, tool: string, locator: unknown, text: string, complete = true): void => {
 		const sources = researchTurns.get(state)?.scope.sources;
-		if (sources === undefined || typeof locator !== "string" || locator.length > 4096 || !text) return;
-		const kind = tool === "bash" ? "observed execution" : /^https?:\/\//iu.test(locator) ? "public document" : "local material";
+		if (sources === undefined || typeof locator !== "string" || locator.length > 4096) return;
 		sources.delete(locator);
+		if (!text.trim()) return;
+		const kind = tool === "bash" ? "observed execution" : isPublicLocator(locator) ? "public document" : "local material";
 		const raw = locator.endsWith(":raw") && !/:-?\d[\d,:+-]*$/u.test(locator.slice(0, -4));
 		const limit = raw ? 256_000 : 64_000;
 		const whole = complete && text.length <= limit && (tool === "bash" || raw);
 		sources.set(locator, { kind, text: text.slice(0, limit), whole });
 		if (sources.size > 32) sources.delete(sources.keys().next().value!);
 	};
-	const invalidateWrittenSources = (state: JevState, tool: string, input: unknown): void => {
-		const sources = researchTurns.get(state)?.scope.sources;
-		if (sources === undefined || !["write", "edit", "ast_edit"].includes(tool)) return;
-		const patch = asRecord(input)?.["input"];
-		const targets = typeof patch === "string" ? [...patch.matchAll(/^\[([^\]\r\n]+)#[A-F0-9]{4}\]$/gm)].map(match => match[1]!) : [];
-		const named = targetOf(input);
-		if (targets.length === 0 && named !== "(unnamed target)") targets.push(named);
-		const key = (path: string): string => resolve(path.replace(/:(?:raw|\d[\d,:+-]*|-?\d+|raw:[\d,:+-]+)$/u, ""));
-		const written = new Set(targets.map(key));
-		for (const [locator, evidence] of sources) {
-			if (evidence.kind === "local material" && (written.size === 0 || written.has(key(locator)))) sources.delete(locator);
+	const invalidateFileEvidence = (session: string, state: JevState, written: ReadonlySet<string> | undefined): void => {
+		for (const start of executionStarts.get(session)?.values() ?? []) {
+			const read = start.read;
+			if (start.owner === state && read?.path !== undefined && (written === undefined || written.has(read.path))) {
+				read.superseded = true;
+			}
+		}
+		const research = researchTurns.get(state);
+		const clear = (scope: EvidenceScope | undefined): void => {
+			if (scope === undefined) return;
+			for (const [locator, evidence] of scope.sources) {
+				if (evidence.kind !== "local material") continue;
+				if (written === undefined || written.has(localSourcePath(locator))) {
+					scope.sources.delete(locator);
+				}
+			}
+		};
+		clear(research?.scope);
+		if (research?.previous !== research?.scope) clear(research?.previous);
+		const code = observedEvidence.get(state)?.code;
+		if (code === undefined) return;
+		if (written === undefined) code.clear();
+		else for (const paths of code.keys()) {
+			if (paths === undefined) code.delete(paths);
+			else for (const path of paths) {
+				if (!written.has(path)) continue;
+				code.delete(paths);
+				break;
+			}
 		}
 	};
-	const saveObservation = (state: JevState, tool: string, input: unknown, content: unknown, succeeded: boolean, consequential: boolean): void => {
+	const observationsFor = (state: JevState): Observations => {
+		const existing = observedEvidence.get(state);
+		if (existing !== undefined) return existing;
+		const observations = { code: new Map(), execution: new Map(), version: 0, codeVersion: 0 };
+		observedEvidence.set(state, observations);
+		return observations;
+	};
+	const advanceWorkEvidence = (session: string, state: JevState, unknownTargets = false): void => {
+		const observations = observationsFor(state);
+		observations.codeVersion += 1;
+		observations.version += 1;
+		observations.execution.clear();
+		if (unknownTargets) invalidateFileEvidence(session, state, undefined);
+	};
+	const codeVersionOf = (state: JevState): number => observedEvidence.get(state)?.codeVersion ?? 0;
+	const saveObservation = (state: JevState, tool: string, input: unknown, content: unknown, succeeded: boolean, consequential: boolean,
+		paths?: ReadonlySet<string>): void => {
 		if (state.request?.weight === "quiet" && state.task === undefined && !activeIssueDevelopment.has(state)) return;
 		const kind = tool === "bash" || tool === "eval" ? "execution"
-			: consequential && succeeded && ["write", "edit", "ast_edit"].includes(tool) ? "code" : undefined;
+			: consequential && succeeded && isFileEdit(tool) ? "code" : undefined;
 		if (kind === undefined) return;
 		const target = targetOf(input);
 		const data = asRecord(input);
@@ -363,38 +435,58 @@ export function createJevController(deps: ControllerDeps): JevController {
 				: tool === "edit" && typeof data?.["input"] === "string" ? data["input"]
 					: tool === "write" && typeof data?.["content"] === "string" ? data["content"] : JSON.stringify(input ?? null);
 		const output = excerptOfFullContent(content);
+		if (kind === "execution" && consequential && !output.trim()) return;
 		const quote = `${succeeded ? "Succeeded" : "Failed"}: ${tool} ${target.slice(0, 200)}\n` +
 			`${observationExcerpt(invocation)}\n${observationExcerpt(output)}`;
-		const observations = observedEvidence.get(state) ?? { code: new Map(), execution: new Map(), version: 0 };
+		const observations = observationsFor(state);
 		const activeIssue = activeIssueDevelopment.has(state);
-		const key = kind === "code" ? target : `${tool}:${invocation}`;
-		if (!activeIssue && observations[kind].get(key)?.quote === quote) return;
-		// A verification before a subsequent source change does not establish the changed result.
-		if (kind === "code") observations.execution.clear();
+		const key = `${tool}:${invocation}`;
+		if (kind === "execution" && !activeIssue && observations.execution.get(key)?.quote === quote) return;
 		// Keep distinct changed targets and verification commands, not the same five most recent effects.
 		const entry: Evidence = { kind, source: `${tool}: ${target.slice(0, 200)}`, quote };
 		observations.version += 1;
-		const setRecent = <T extends Evidence>(group: Map<string, T>, evidence: T): void => {
+		const setRecent = <K, T extends Evidence>(group: Map<K, T>, key: K, evidence: T): void => {
 			group.delete(key);
 			group.set(key, evidence);
 			if (group.size > 24) group.delete(group.keys().next().value!);
 		};
-		if (kind === "code") setRecent(observations.code, entry);
-		else setRecent(observations.execution, { ...entry, observedAt: observations.version });
-		observedEvidence.set(state, observations);
+		if (kind === "code") setRecent(observations.code, paths, entry);
+		else setRecent(observations.execution, key, { ...entry, observedAt: observations.version });
 	};
 	const evidenceFor = (state: JevState): Evidence[] => {
 		const observations = observedEvidence.get(state);
 		return observations === undefined ? [] : [...observations.code.values(), ...observations.execution.values()];
 	};
-	const checkObservedOutcome = (ctx: unknown, state: JevState): Promise<ToolOutcome> => {
+	const replayOutcome = (outcome: ToolOutcome): ToolOutcome => ({ ...outcome, details: { ...outcome.details, replayed: true } });
+	const checkObservedOutcome = (ctx: unknown, state: JevState, automatic = false): Promise<ToolOutcome> => {
 		const binding = outcomeBinding(state);
 		const pending = outcomeInFlight.get(state);
-		if (pending?.binding === binding) return pending.result;
+		if (pending?.binding === binding) return pending.result.then(replayOutcome);
 		const snapshot = structuredClone(state);
 		snapshot.usage = state.usage;
-		const result = observedOutcome(activitiesFor(ctx), snapshot, evidenceFor(state),
-			() => current(ctx, state) && outcomeBinding(state) === binding).finally(() => {
+		const valid = () => current(ctx, state) && outcomeBinding(state) === binding;
+		const evidence = evidenceFor(state);
+		const submitted = { aspect: "outcome", observations: evidence };
+		const subject = state.plan?.planDigest ?? objectiveOf(state) ?? "jev_acceptance";
+		const journal = resultsFor(state).begin(resultBinding(state, "jev_acceptance/outcome"));
+		if (state.requirementsApproval !== undefined) journal.link("jev_requirements");
+		if (state.plan !== undefined) journal.link("jev_plan_review");
+		const result = observedOutcome(activitiesFor(ctx), snapshot, evidence, valid).catch((): ToolOutcome => ({
+			ok: false, text: "Outcome acceptance could not be completed. Work may continue.", details: { kind: "unavailable" },
+		})).then(answer => {
+			const outcome: ToolOutcome = valid() || answer.details?.["kind"] === "stale"
+				? answer : { ok: false, text: STALE_MODE_REASON, details: { kind: "stale" } };
+			const resultId = journal.record("jev_acceptance/outcome", subject, submitted, outcome);
+			const recorded = { ...outcome, details: { ...outcome.details, resultId } };
+			if (outcome.details?.["kind"] !== "stale") {
+				if (outcome.details?.["prerequisite"] === undefined) {
+					outcomeChecks.set(state, { binding, result: recorded, ...(automatic ? { automaticAt: Date.now() } : {}) });
+				}
+				if (automatic) recordDiagnostic(state, outcome);
+				recordRecovery(state, "jev_acceptance", submitted, recorded);
+			}
+			return recorded;
+		}).finally(() => {
 			if (outcomeInFlight.get(state)?.result === result) outcomeInFlight.delete(state);
 		});
 		outcomeInFlight.set(state, { binding, result });
@@ -512,8 +604,9 @@ export function createJevController(deps: ControllerDeps): JevController {
 		const balance = deps.config.billing.balance;
 		const activities = Object.entries(state.stats).map(([name, count]) => `${name}: ${count.ok} completed, ${count.fail} not completed`).join(", ");
 		const observed = outcomeChecks.get(state);
-		const applicableOutcome = observed?.binding === binding.work ? observed : undefined;
-		const outcome = applicableOutcome ? outcomeSummary(applicableOutcome.result) : "Not checked";
+		const pending = binding.work !== undefined && outcomeInFlight.get(state)?.binding === binding.work;
+		const applicableOutcome = !pending && observed?.binding === binding.work ? observed : undefined;
+		const outcome = pending ? "Pending" : applicableOutcome ? outcomeSummary(applicableOutcome.result) : "Not checked";
 		const currentReview = applicableOutcome?.result.details?.["check"] === "planned_outcome" ? `\n\n${applicableOutcome.result.text}` : "";
 		const recent = diagnosticResults.get(state)?.list(binding) ?? [];
 		const results = recent.slice(0, 8).map(formatResult).join("\n");
@@ -528,7 +621,6 @@ export function createJevController(deps: ControllerDeps): JevController {
 				}
 			}
 			const contextTool = async (_activity: ControllerActivityDeps, state: JevState, params: unknown, ctx?: unknown): Promise<ToolOutcome> => {
-				const pending = pendingEffects.get(sessionIdOf(ctx));
 				const input = asRecord(params);
 				if (input?.["action"] === "result") {
 					const id = input["sourceId"];
@@ -546,19 +638,21 @@ export function createJevController(deps: ControllerDeps): JevController {
 				if (input?.["action"] !== "list") return { ok: false, text: "Choose list, read, or result.", details: { kind: "invalid" } };
 				try {
 					const sources = (deps.context?.list() ?? []).map(({ content: _content, ...source }) => source);
-					const observed = outcomeChecks.get(state);
 					const binding = await inspectPlanBinding(ctx, state);
+					const pending = pendingEffects.get(sessionIdOf(ctx));
+					const observed = outcomeChecks.get(state);
+					const checking = binding.work !== undefined && outcomeInFlight.get(state)?.binding === binding.work;
 					const results = diagnosticResults.get(state)?.list(binding) ?? [];
 					const recent = results.slice(0, 8).map(formatResult).join("\n");
 					return {
 						ok: true,
-						text: `${contextIntroduction}\nCurrent objective: ${state.task?.request ?? state.request?.text ?? "not registered"}\n${JSON.stringify(sources, null, 2)}\n${diagnosticSummary(state)}${recent ? `\nRecent subjects:\n${recent}` : ""}${state.hold === undefined ? "" : `\nOriginal diagnostic finding:\n${JSON.stringify(state.hold, null, 2)}`}`,
+						text: `${contextIntroduction}\nCurrent objective: ${state.task?.request ?? state.request?.text ?? "not registered"}\n${JSON.stringify(sources, null, 2)}\n${diagnosticSummary(state)}${checking ? "\nOutcome: Pending." : ""}${recent ? `\nRecent subjects:\n${recent}` : ""}${state.hold === undefined ? "" : `\nOriginal diagnostic finding:\n${JSON.stringify(state.hold, null, 2)}`}`,
 						details: {
 							sources, revision: state.revision, findings: state.findings ?? [],
 							acceptance: state.acceptance.filter(entry => entry.revision === state.revision),
 							pendingEffects: [...(pending ?? [])].map(([jobId, effect]) => ({ jobId, tool: effect.tool })),
 							results,
-							outcome: observed?.binding === binding.work ? observed?.result.details : undefined,
+							outcome: checking ? { status: "pending" } : observed?.binding === binding.work ? observed?.result.details : undefined,
 						},
 					};
 				} catch (error) {
@@ -636,28 +730,32 @@ export function createJevController(deps: ControllerDeps): JevController {
 									return { ok: false, text: "Acceptance is not checked while background effects are unobserved. Work and completion may continue.", details: { prerequisite: true } };
 								}
 							}
-							const isOutcome = name === "jev_acceptance" && asRecord(params)?.["aspect"] === "outcome";
+							const binding = outcomeBinding(state);
+							if (name === "jev_acceptance" && asRecord(params)?.["aspect"] === "outcome") {
+								if (deps.autonomy !== undefined) {
+									return { ok: false, text: "Use business or architecture acceptance in a strict run.", details: { kind: "invalid" } };
+								}
+								const cached = outcomeChecks.get(state);
+								if (cached?.binding === binding && reuseOutcome(cached.result)) {
+									const plan = state.plan;
+									if (plan !== undefined) {
+										const artifact = await activitiesFor(ctx).readArtifact!(plan.planUrl).catch(() => null);
+										if (!current(ctx, state) || outcomeBinding(state) !== binding || artifact === null || sha256(artifact) !== plan.planDigest) {
+											if (outcomeChecks.get(state) === cached) outcomeChecks.delete(state);
+											return { ok: false, text: "The plan or observations changed; no previous acceptance applies to the current work.", details: { kind: "stale" } };
+										}
+									}
+									return replayOutcome(cached.result);
+								}
+								return await checkObservedOutcome(ctx, state);
+							}
 							const issueAcceptance = name === "jev_issue" && asRecord(params)?.["phase"] === "accept";
-							const resultBindingTool = isOutcome || issueAcceptance ? "jev_acceptance/outcome" : name;
+							const resultBindingTool = issueAcceptance ? "jev_acceptance/outcome" : name;
 							const issuePending = issueAcceptance && (pendingEffects.get(sessionIdOf(ctx))?.size ?? 0) > 0;
 							const before = objectiveOf(state);
-							const binding = outcomeBinding(state);
 							const journal = deps.autonomy === undefined && name !== "jev_context" ? resultsFor(state) : undefined;
 							const pendingResult = journal?.begin(resultBinding(state, resultBindingTool));
-							if (state.requirementsApproval !== undefined && (name === "jev_plan_review" || isOutcome)) pendingResult?.link("jev_requirements");
-							if (state.plan !== undefined && isOutcome) pendingResult?.link("jev_plan_review");
-							const cached = isOutcome ? outcomeChecks.get(state) : undefined;
-							if (cached?.binding === binding && reuseOutcome(cached.result)) {
-								const plan = state.plan;
-								if (plan !== undefined) {
-									const artifact = await activitiesFor(ctx).readArtifact!(plan.planUrl).catch(() => null);
-									if (!current(ctx, state) || outcomeBinding(state) !== binding || artifact === null || sha256(artifact) !== plan.planDigest) {
-										outcomeChecks.delete(state);
-										return { ok: false, text: "The plan or observations changed; no previous acceptance applies to the current work.", details: { kind: "stale" } };
-									}
-								}
-								return { ...cached.result, details: { ...cached.result.details, replayed: true } };
-							}
+							if (state.requirementsApproval !== undefined && name === "jev_plan_review") pendingResult?.link("jev_requirements");
 							const activityDeps: ControllerActivityDeps = activitiesFor(ctx);
 							if (pendingResult !== undefined) {
 								activityDeps.observeSource = pendingResult.observe;
@@ -687,38 +785,25 @@ export function createJevController(deps: ControllerDeps): JevController {
 									};
 								}
 							}
-							const result: ToolOutcome = isOutcome
-								? deps.autonomy === undefined
-									? await checkObservedOutcome(ctx, state)
-									: { ok: false, text: "Use business or architecture acceptance in a strict run.", details: { kind: "invalid" } }
-								: await activity(activityDeps, state, params, ctx);
-							if (!current(ctx, state) || ((isOutcome || issueAcceptance) && outcomeBinding(state) !== binding) ||
+							const result = await activity(activityDeps, state, params, ctx);
+							if (!current(ctx, state) || (issueAcceptance && outcomeBinding(state) !== binding) ||
 								(issueAcceptance && !issuePending && (pendingEffects.get(sessionIdOf(ctx))?.size ?? 0) > 0) ||
 								(["jev_fact_check", "jev_anti_slop", "jev_issue", "jev_todo"].includes(name) &&
 									pendingResult?.stillCurrent(resultBinding(state, resultBindingTool)) === false)) {
 								return { ok: false, text: STALE_MODE_REASON, details: { kind: "stale" } };
 							}
 							if (name === "jev_issue" && result.details?.["status"] === "development_ready") activeIssueDevelopment.add(state);
-							if (isOutcome && result.details?.["prerequisite"] === undefined && result.details?.["kind"] !== "stale") {
-								if (outcomeChecks.get(state)?.result === result) return { ...result, details: { ...result.details, replayed: true } };
-								outcomeChecks.set(state, { binding, result });
-							}
 							if (before !== objectiveOf(state) && name === "jev_reaim") observedEvidence.delete(state);
 							await snapshotApproval(ctx, state, name, result);
-							recordRecovery(state, name, isOutcome ? { aspect: "outcome", evidence: evidenceFor(state) } : params, result);
+							recordRecovery(state, name, params, result);
 							await deps.autonomy?.checkpoint(ctx, state, name, params);
 							const input = asRecord(params);
 							const artifact = input?.["artifact"] ?? input?.["body"];
 							const exactDigest = name === "jev_todo" ? result.details?.["artifactDigest"] : name === "jev_issue" ? result.details?.["issueDigest"] : undefined;
 							const subject = typeof exactDigest === "string" ? exactDigest :
 								typeof artifact === "string" ? sha256(artifact) : state.plan?.planDigest ?? objectiveOf(state) ?? name;
-							const submitted = isOutcome ? { aspect: "outcome", observations: evidenceFor(state) } : params;
-							const resultId = pendingResult?.record(isOutcome ? "jev_acceptance/outcome" : name, subject, submitted, result,
-								resultBinding(state, resultBindingTool));
-							if (isOutcome && resultId !== undefined && outcomeChecks.get(state)?.result === result) {
-								const cachedResult = outcomeChecks.get(state)!;
-								outcomeChecks.set(state, { ...cachedResult, result: { ...result, details: { ...result.details, resultId } } });
-							}
+							const resultId = pendingResult?.record(name, subject, params, result,
+								result.details?.["kind"] === "stale" ? undefined : resultBinding(state, resultBindingTool));
 							const details = { ...result.details, ...(resultId === undefined ? {} : { resultId }),
 								...(preparation.problems.length === 0 ? {} : { contextProblems: preparation.problems }) };
 							return { ...result, details };
@@ -783,7 +868,13 @@ export function createJevController(deps: ControllerDeps): JevController {
 					activityLocks.delete(id);
 					ownerInputPending.delete(id);
 					lastHostPrompt.delete(id);
-					pendingEffects.delete(id);
+					if (deps.autonomy === undefined) {
+						const pending = pendingEffects.get(id);
+						for (const [jobId, effect] of pending ?? []) {
+							if (!effect.consequential) pending?.delete(jobId);
+						}
+						if (pending?.size === 0) pendingEffects.delete(id);
+					}
 					const isIdle = asRecord(ctx)?.["isIdle"];
 					if (typeof isIdle === "function" && !isIdle.call(ctx)) {
 						modeUpdate.set(id, { content: mode === "off"
@@ -804,11 +895,14 @@ export function createJevController(deps: ControllerDeps): JevController {
 				states.delete(id); disabledSessions.delete(id); ownerInputPending.delete(id);
 				lastHostPrompt.delete(id); activityLocks.delete(id); modeUpdate.delete(id);
 				pendingEffects.delete(id);
+				executionStarts.delete(id);
 			});
 			pi.on("input", (event, ctx) => {
 				if (disabled(ctx) || deps.autonomy !== undefined) return;
 				const input = asRecord(event);
 				if ((input?.["source"] === "interactive" || input?.["source"] === "rpc") && typeof input["text"] === "string") {
+					// OMP emits input before dispatching these commands. Inspecting diagnostics is not a new objective.
+					if (/^\s*\/jev(?:-status)?(?:\s|$)/u.test(input["text"])) return;
 					captureOwner(ctx, input["text"], input["source"]);
 					ownerInputPending.add(sessionIdOf(ctx));
 				}
@@ -855,9 +949,42 @@ export function createJevController(deps: ControllerDeps): JevController {
 				return { systemPrompt: [...existing, ...(state.request?.weight === "judged" ? [LEAN_GUIDANCE] : []),
 					...(researchTurns.get(state)?.required ? [FACT_CHECK_GUIDANCE] : [])] };
 			});
+			const supersedeBashEvidence = (session: string, state: JevState, command: string): void => {
+				observedEvidence.get(state)?.spills?.delete(command);
+				const task = executionTaskOf(state);
+				for (const jobs of [executionStarts.get(session), pendingEffects.get(session)]) {
+					for (const job of jobs?.values() ?? []) {
+						if (job.owner === state && job.task === task && job.bashCommand === command) job.superseded = true;
+					}
+				}
+			};
 			pi.on("tool_call", async (event, ctx) => {
 				// Jev never controls ordinary admission. Strict containment is a separate owner boundary.
-				if (deps.autonomy === undefined) return undefined;
+				if (deps.autonomy === undefined) {
+					const record = asRecord(event);
+					const id = record?.["toolCallId"];
+					if (typeof id === "string" && (record?.["toolName"] === "bash" || record?.["toolName"] === "eval" || record?.["toolName"] === "read")) {
+						const session = sessionIdOf(ctx);
+						const owner = disabled(ctx) ? undefined : stateFor(ctx);
+						const starts = executionStarts.get(session) ?? new Map();
+						const locator = record?.["toolName"] === "read" ? readLocatorOf(record["input"]) : undefined;
+						const scope = owner === undefined ? undefined : researchTurns.get(owner)?.scope;
+						const read = typeof locator !== "string" ? undefined :
+							{ locator, scope, path: isPublicLocator(locator) ? undefined : localSourcePath(locator) };
+						if (read !== undefined && scope !== undefined) {
+							for (const start of starts.values()) {
+								if (start.read?.scope === scope && start.read.locator === locator) start.read.superseded = true;
+							}
+						}
+						const command = record["toolName"] === "bash" ? asRecord(record["input"])?.["command"] : undefined;
+						const bashCommand = typeof command === "string" ? command : undefined;
+						if (owner !== undefined && bashCommand !== undefined) supersedeBashEvidence(session, owner, bashCommand);
+						starts.set(id, { owner, task: owner === undefined ? undefined : executionTaskOf(owner), bashCommand,
+							codeVersion: owner === undefined ? 0 : codeVersionOf(owner), startedAt: Date.now(), read });
+						executionStarts.set(session, starts);
+					}
+					return undefined;
+				}
 				const verdict = deps.autonomy.beforeTool(ctx, event);
 				if (verdict?.block) return { block: true, reason: verdict.reason };
 				const record = asRecord(event);
@@ -872,12 +999,14 @@ export function createJevController(deps: ControllerDeps): JevController {
 				catch (error) { pi.logger?.warn?.("jevstice: could not archive a background diagnostic", error); }
 				const kind = diagnosticKind(outcome);
 				if ((kind === "failed" || kind === "inconclusive") && outcome.details?.["check"] !== "planned_outcome") {
-					modelFeedback.set(state, { binding: bindingOf(state), content, timestamp: Date.now() });
+					const acceptance = type === "jev.acceptance";
+					modelFeedback.set(state, { binding: acceptance ? outcomeBinding(state) : bindingOf(state), outcome: acceptance,
+						content, timestamp: Date.now() });
 				}
 			};
-			const diagnoseAction = (ctx: unknown, state: JevState, tool: string, input: unknown, hostOutcome: { succeeded: boolean; observed: string }): void => {
+			const diagnoseAction = (ctx: unknown, state: JevState, tool: string, input: unknown, hostOutcome: { succeeded: boolean; observed: string }, sameTask = true): void => {
 				recordDiagnostic(state, { ok: true, text: "Work has not been checked.", details: { skipped: true } }, true);
-				if (deps.autonomy !== undefined || !hostOutcome.succeeded) return;
+				if (deps.autonomy !== undefined || !hostOutcome.succeeded || !sameTask) return;
 				if (state.pendingOwnerMessages?.length) return;
 				const planned = state.plan !== undefined && state.task !== undefined && state.planTopics.length > 0;
 				const command = asRecord(input)?.["command"];
@@ -913,10 +1042,22 @@ export function createJevController(deps: ControllerDeps): JevController {
 				}).then(settle, error =>
 					settle({ ok: false, text: String(error), details: { kind: "unavailable" } }));
 			};
+			const rememberBackground = (session: string, jobId: string, effect: PendingEffect): void => {
+				const pending = pendingEffects.get(session) ?? new Map<string, PendingEffect>();
+				pending.set(jobId, effect);
+				pendingEffects.set(session, pending);
+			};
+			const invalidateForeignEffect = (session: string, state: JevState): void => {
+				// Move the workspace revision without recording work or output from another mode.
+				state.revision += 1;
+				delete state.completion;
+				advanceWorkEvidence(session, state, true);
+			};
 			const settleBackground = (ctx: unknown, entry: Record<string, unknown>, wait = false): void => {
-				if (deps.autonomy !== undefined || disabled(ctx)) return;
+				if (deps.autonomy !== undefined) return;
 				const jobs = asRecord(entry["details"])?.["jobs"];
-				const pending = pendingEffects.get(sessionIdOf(ctx));
+				const session = sessionIdOf(ctx);
+				const pending = pendingEffects.get(session);
 				if (!Array.isArray(jobs) || pending === undefined) return;
 				const observedAt = wait ? Date.now() : entry["timestamp"];
 				if (typeof observedAt !== "number" || !Number.isFinite(observedAt)) return;
@@ -928,19 +1069,31 @@ export function createJevController(deps: ControllerDeps): JevController {
 					const effect = pending.get(id);
 					if (effect === undefined || effect.tool !== job?.["type"] || observedAt < effect.startedAt) continue;
 					pending.delete(id);
+					if (pending.size === 0) pendingEffects.delete(session);
+					if (disabled(ctx)) continue;
 					const state = stateFor(ctx);
+					if (state !== effect.owner) {
+						if (effect.consequential) invalidateForeignEffect(session, state);
+						continue;
+					}
+					const sameTask = executionTaskOf(state) === effect.task;
 					const output = job?.["resultText"] ?? job?.["errorText"] ?? (jobs.length === 1 && !wait ? entry["content"] : []);
-					const observed = excerptOfFullContent(output);
-					if (state !== effect.owner || objectiveOf(state) !== effect.task) continue;
+					const observed = sameTask ? excerptOfFullContent(output) : "Background effect from an earlier request";
 					const action = { tool: effect.tool, target: targetOf(effect.input), excerpt: observed };
 					const succeeded = status === "completed";
+					const fresh = sameTask && codeVersionOf(state) === effect.codeVersion;
 					if (effect.consequential) {
 						if (succeeded) recordAction(state, action); else recordFailedAction(state, action);
-						state.diagnostics!.checks.not_checked -= 1;
-						state.diagnostics!.work.not_checked -= 1;
-						diagnoseAction(ctx, state, effect.tool, effect.input, { succeeded, observed });
+						advanceWorkEvidence(session, state, !sameTask);
+						if (sameTask) {
+							state.diagnostics!.checks.not_checked -= 1;
+							state.diagnostics!.work.not_checked -= 1;
+							diagnoseAction(ctx, state, effect.tool, effect.input, { succeeded, observed });
+						}
 					}
-					if (succeeded && effect.tool === "bash") observeSource(state, "bash", asRecord(effect.input)?.["command"], observed);
+					// Observe the workspace effect without attributing another task's output to this one.
+					if (!fresh || effect.superseded) continue;
+					if (effect.tool === "bash") observeSource(state, "bash", asRecord(effect.input)?.["command"], succeeded ? observed : "");
 					saveObservation(state, effect.tool, effect.input, output, succeeded, effect.consequential);
 				}
 			};
@@ -951,29 +1104,14 @@ export function createJevController(deps: ControllerDeps): JevController {
 				const evidence = evidenceFor(state);
 				if (evidence.length === 0 && state.plan === undefined && state.planDraft?.outlineApproved !== true) return;
 				const binding = outcomeBinding(state);
-				if (outcomeChecks.get(state)?.binding === binding || outcomeInFlight.get(state)?.binding === binding) return;
-				const valid = () => current(ctx, state) && outcomeBinding(state) === binding;
-				void checkObservedOutcome(ctx, state).then(outcome => {
-					if (!valid() || outcomeChecks.get(state)?.binding === binding || outcome.details?.["kind"] === "stale") return;
-					const pending = resultsFor(state).begin(resultBinding(state, "jev_acceptance/outcome"));
-					if (state.requirementsApproval !== undefined) pending.link("jev_requirements");
-					if (state.plan !== undefined) pending.link("jev_plan_review");
-					const resultId = pending.record("jev_acceptance/outcome", state.plan?.planDigest ?? objectiveOf(state) ?? "jev_acceptance",
-						{ aspect: "outcome", observations: evidence }, outcome);
-					if (outcome.details?.["prerequisite"] === undefined) {
-						outcomeChecks.set(state, { binding, result: { ...outcome, details: { ...outcome.details, resultId } }, automaticAt: Date.now() });
-					}
-					recordDiagnostic(state, outcome);
-					recordRecovery(state, "outcome", { evidence, binding }, outcome);
+				const previous = outcomeChecks.get(state);
+				if (previous?.binding === binding && reuseOutcome(previous.result) || outcomeInFlight.get(state)?.binding === binding) return;
+				void checkObservedOutcome(ctx, state, true).then(outcome => {
+					if (!current(ctx, state) || outcomeBinding(state) !== binding || outcome.details?.["kind"] === "stale") return;
 					publishDiagnostic(state, "jev.acceptance", outcome.details?.["check"] === "planned_outcome" ? "Jev · Plan acceptance" : "Jev · Observed outcome", outcome);
-				}).catch(() => {
-					if (!valid()) return;
-					const outcome = { ok: false, text: "Automatic acceptance could not be completed. Work may continue.", details: { kind: "unavailable" } };
-					recordDiagnostic(state, outcome, false);
-					publishDiagnostic(state, "jev.acceptance", "Jev · Outcome", outcome);
-				});
+				}).catch(error => pi.logger?.warn?.("jevstice: could not settle automatic acceptance", error));
 			};
-			pi.on("context", (event, ctx) => {
+			pi.on("context", async (event, ctx) => {
 				const messages = asRecord(event)?.["messages"];
 				if (!Array.isArray(messages)) return;
 				for (const value of messages) {
@@ -991,11 +1129,14 @@ export function createJevController(deps: ControllerDeps): JevController {
 				if (mode !== undefined) {
 					retained.push({ role: "custom", customType: "jev.mode-advisory", display: false, ...mode });
 				}
-				const review = state === undefined || disabled(ctx) ? undefined : outcomeChecks.get(state);
-				const currentReview = state !== undefined && review?.automaticAt !== undefined && review.binding === outcomeBinding(state) &&
+				const planBinding = state !== undefined && !disabled(ctx) && outcomeChecks.get(state)?.automaticAt !== undefined
+					? await inspectPlanBinding(ctx, state) : undefined;
+				const review = state === undefined || !current(ctx, state) ? undefined : outcomeChecks.get(state);
+				const currentReview = review?.automaticAt !== undefined && review.binding === planBinding?.work &&
 					review.result.details?.["check"] === "planned_outcome" ? review : undefined;
 				const feedback = state === undefined || disabled(ctx) ? undefined : modelFeedback.get(state);
-				const actionable = state !== undefined && feedback !== undefined && feedback.binding === bindingOf(state);
+				const actionable = state !== undefined && feedback !== undefined &&
+					feedback.binding === (feedback.outcome ? outcomeBinding(state) : bindingOf(state));
 				if (currentReview !== undefined) {
 					retained.push({ role: "custom", customType: "jev.feedback", content: currentReview.result.text, display: false, timestamp: currentReview.automaticAt });
 				} else if (actionable) {
@@ -1004,17 +1145,24 @@ export function createJevController(deps: ControllerDeps): JevController {
 				const research = state === undefined || disabled(ctx) ? undefined : researchTurns.get(state);
 				const required = research?.required === true && !research.attempted;
 				if (required) retained.push({ role: "custom", customType: "jev.fact-check-reminder", content: FACT_CHECK_GUIDANCE, display: false, timestamp: research.timestamp });
-				if (mode !== undefined || retained.length !== messages.length || actionable || required) return { messages: retained };
+				if (mode !== undefined || retained.length !== messages.length || currentReview !== undefined || actionable || required) {
+					return { messages: retained };
+				}
 			});
 			pi.on("tool_result", async (event, ctx) => {
 				const record = asRecord(event);
 				const details = asRecord(record?.["details"]);
+				const session = sessionIdOf(ctx);
+				const starts = executionStarts.get(session);
+				const call = record?.["toolCallId"];
+				const started = typeof call === "string" ? starts?.get(call) : undefined;
+				if (typeof call === "string" && starts?.delete(call) && starts.size === 0) executionStarts.delete(session);
 				// A standalone Jev command can background before OMP returns its dispatch receipt.
 				// Accept only the documented literal form; compound shell runs still need classification.
 				const shell = asRecord(record?.["input"]);
 				const command = shell?.["command"];
 				if (deps.autonomy === undefined && record?.["toolName"] === "bash" && shell?.["pty"] !== true && typeof command === "string") {
-					const name = /^(jev_[a-z_]+)[ \t]+(?:--help|-j[ \t]+'[^']*'(?:\\''[^']*')*)[ \t]*$/u.exec(command.trim())?.[1];
+					const name = /^(jev_[a-z_]+)[ \t]+(?:--help|(?:-j|--json)[ \t]+'[^']*'(?:\\''[^']*')*)[ \t]*$/u.exec(command.trim())?.[1];
 					if (name !== undefined && diagnosticNames.has(name)) return;
 				}
 				const forwarded = asRecord(details?.["xdev"]);
@@ -1023,53 +1171,101 @@ export function createJevController(deps: ControllerDeps): JevController {
 				if (typeof tool !== "string" || (delegated && tool.startsWith("jev_"))) return;
 				const input = delegated ? forwarded["args"] : record?.["input"];
 				const consequential = deps.autonomy?.consequential(tool, input) ?? isConsequentialMutation(tool, input);
-				if (disabled(ctx) && deps.autonomy === undefined) return;
-				const state = stateFor(ctx);
 				const succeeded = record?.["isError"] !== true;
-				const asyncReceipt = asRecord((delegated ? asRecord(forwarded["inner"]) : details)?.["async"]);
-				const research = deps.autonomy === undefined ? researchTurns.get(state) : undefined;
-				if (research !== undefined && asyncReceipt === undefined) {
-					if (isResearchTool(tool, input)) research.required = true;
-					const args = asRecord(input);
-					const locator = tool === "read" ? args?.["path"] ?? args?.["url"] ?? args?.["file_path"]
-						: tool === "bash" ? args?.["command"] : undefined;
-					if (succeeded && locator !== undefined) {
-						const sourceDetails = delegated ? asRecord(forwarded["inner"]) : details;
-						const display = tool === "read" ? asRecord(sourceDetails?.["displayContent"]) : undefined;
-						const lines = display?.["lineNumbers"];
-						const text = typeof display?.["text"] === "string" && Array.isArray(lines) && lines.length > 0 &&
-							lines.every((line, index) => typeof line === "number" && (index === 0 || line === lines[index - 1] + 1))
-							? display["text"] : excerptOfFullContent(record?.["content"]);
-						const limits = asRecord(asRecord(sourceDetails?.["meta"])?.["limits"]);
-						const ids = new Set(Object.values(limits ?? {}).map(value => asRecord(value)?.["artifactId"])
-							.filter((id): id is string => typeof id === "string" && /^\d+$/u.test(id)));
-						const limited = Object.keys(limits ?? {}).length > 0;
-						const spill = tool === "bash" && ids.size === 1 ? await readSessionArtifact(ctx, `${ids.values().next().value!}.log`, 64_000) : null;
-						if (current(ctx, state) && researchTurns.get(state) === research) {
-							observeSource(state, tool, locator, spill ?? text, !limited || spill !== null);
-						}
-					}
+				if (deps.autonomy === undefined && tool === "wait" && succeeded && details?.["op"] === "wait") {
+					settleBackground(ctx, record!, true);
 				}
-				const action = { tool, target: targetOf(input), excerpt: [changeOf(input), excerptOf(record?.["content"])].join("\n") };
+				const asyncReceipt = asRecord((delegated ? asRecord(forwarded["inner"]) : details)?.["async"]);
+				const jobId = typeof asyncReceipt?.["jobId"] === "string" && asyncReceipt["type"] === tool ? asyncReceipt["jobId"] : undefined;
+				const off = disabled(ctx);
+				if (deps.autonomy === undefined && (off || (started !== undefined && started.owner !== states.get(session)))) {
+					if (consequential) {
+						if (jobId !== undefined) rememberBackground(session, jobId, {
+							tool, input: undefined, startedAt: started?.startedAt ?? Date.now(), task: undefined, codeVersion: 0, consequential,
+						});
+						if (!off && (asyncReceipt === undefined || jobId !== undefined)) invalidateForeignEffect(session, stateFor(ctx));
+					}
+					return;
+				}
+				const state = stateFor(ctx);
+				const sourceRead = started?.read;
+				if (sourceRead !== undefined && (sourceRead.superseded || sourceRead.scope !== researchTurns.get(state)?.scope)) return;
+				const belongsToTask = () => started === undefined || started.task === executionTaskOf(state);
+				const sameTask = belongsToTask();
+				const observed = sameTask ? excerptOf(record?.["content"]) : "Tool effect from an earlier request";
+				const action = { tool, target: targetOf(input), excerpt: sameTask ? [changeOf(input), observed].join("\n") : observed };
+				const fresh = sameTask && started?.superseded !== true &&
+					(started === undefined || sourceRead !== undefined || started.codeVersion === codeVersionOf(state));
 				if (asyncReceipt === undefined) {
-					if (succeeded && consequential) invalidateWrittenSources(state, tool, input);
+					const fileEdit = deps.autonomy === undefined && consequential && isFileEdit(tool);
+					const paths = fileEdit ? editedPaths(tool, input) : undefined;
+					if (fileEdit) invalidateFileEvidence(session, state, paths);
 					if (consequential) {
 						if (succeeded) recordAction(state, action); else recordFailedAction(state, action);
-						diagnoseAction(ctx, state, tool, input, { succeeded, observed: excerptOf(record?.["content"]) });
+						if (deps.autonomy === undefined) advanceWorkEvidence(session, state, !sameTask);
+						diagnoseAction(ctx, state, tool, input, { succeeded, observed }, sameTask);
 					}
-					if (deps.autonomy === undefined) saveObservation(state, tool, input, record?.["content"], succeeded, consequential);
+					if (deps.autonomy === undefined && fresh) {
+						let content: unknown = record?.["content"];
+						const research = researchTurns.get(state);
+						if (research !== undefined && isResearchTool(tool, input)) research.required = true;
+						const args = asRecord(input);
+						const locator = tool === "read" ? readLocatorOf(input)
+							: tool === "bash" ? args?.["command"] : undefined;
+						const sourceDetails = delegated ? asRecord(forwarded["inner"]) : details;
+						const limits = asRecord(asRecord(sourceDetails?.["meta"])?.["limits"]);
+						const limited = limits !== undefined && Object.keys(limits).length > 0;
+						let spill: string | null = null;
+						if (tool === "bash" && typeof locator === "string") {
+							if (started?.bashCommand !== locator) supersedeBashEvidence(session, state, locator);
+							if (limited) {
+								const ids = new Set(Object.values(limits).map(value => asRecord(value)?.["artifactId"])
+									.filter((id): id is string => typeof id === "string" && /^\d+$/u.test(id)));
+								if (ids.size === 1) {
+									const observations = observationsFor(state);
+									const pending = observations.spills ??= new Map();
+									const receipt = Symbol();
+									const codeVersion = observations.codeVersion;
+									pending.set(locator, receipt);
+									observations.execution.delete(`bash:${locator}`);
+									research?.scope.sources.delete(locator);
+									observations.version += 1;
+									spill = await readSessionArtifact(ctx, `${ids.values().next().value!}.log`, 64_000);
+									if (pending.get(locator) !== receipt) return;
+									pending.delete(locator);
+									if (!current(ctx, state) || !belongsToTask() ||
+										observedEvidence.get(state) !== observations || observations.codeVersion !== codeVersion) return;
+								}
+							}
+						}
+						if (research !== undefined && researchTurns.get(state) === research && locator !== undefined) {
+							const display = tool === "read" ? asRecord(sourceDetails?.["displayContent"]) : undefined;
+							const lines = display?.["lineNumbers"];
+							const text = typeof display?.["text"] === "string" && Array.isArray(lines) && lines.length > 0 &&
+								lines.every((line, index) => typeof line === "number" && (index === 0 || line === lines[index - 1] + 1))
+								? display["text"] : excerptOfFullContent(content);
+							observeSource(state, tool, locator, succeeded ? spill ?? text : "", !limited || spill !== null);
+						}
+						if (tool === "bash" && limited) content = spill ?? `${excerptOfFullContent(content)}\n[host output incomplete]`;
+						saveObservation(state, tool, input, content, succeeded, consequential, paths);
+					}
 				} else {
-					if (deps.autonomy === undefined && (consequential || tool === "bash" || tool === "eval") &&
-						typeof asyncReceipt["jobId"] === "string" && asyncReceipt["type"] === tool) {
+					if (deps.autonomy === undefined && (consequential || tool === "bash" || tool === "eval") && jobId !== undefined) {
 						if (consequential) recordAction(state, action);
-						const id = sessionIdOf(ctx);
-						const pending = pendingEffects.get(id) ?? new Map<string, PendingEffect>();
-						pending.set(asyncReceipt["jobId"], { tool, input, startedAt: Date.now(), owner: state, task: objectiveOf(state), consequential });
-						pendingEffects.set(id, pending);
+						// A new verification supersedes a verdict in flight without changing the source revision.
+						else if (fresh) observationsFor(state).version += 1;
+						const command = tool === "bash" ? asRecord(input)?.["command"] : undefined;
+						const bashCommand = typeof command === "string" ? command : undefined;
+						if (fresh && bashCommand !== undefined && started?.bashCommand !== bashCommand) {
+							supersedeBashEvidence(session, state, bashCommand);
+						}
+						rememberBackground(session, jobId, {
+							tool, input, startedAt: started?.startedAt ?? Date.now(), owner: state, task: started === undefined ? executionTaskOf(state) : started.task, consequential,
+							codeVersion: started?.codeVersion ?? codeVersionOf(state), bashCommand, superseded: started?.superseded,
+						});
 					}
 					if (consequential) recordDiagnostic(state, { ok: true, text: "Background effect is not yet checked.", details: { skipped: true } }, true);
 				}
-				if (tool === "wait" && record?.["isError"] !== true && asRecord(record?.["details"])?.["op"] === "wait") settleBackground(ctx, record!, true);
 				await deps.autonomy?.toolResult(ctx, state, event);
 			});
 			pi.on("session_stop", async (event, ctx) => {

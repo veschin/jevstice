@@ -17,6 +17,7 @@ import {
 	triage,
 	type ActivityDeps,
 } from "../src/activities.js";
+import { createDiagnosticResults } from "../src/diagnosticResults.js";
 import {
 	acceptanceAt,
 	freshState,
@@ -561,6 +562,85 @@ test("planned review keeps a proven task, a weak task and a contradiction distin
 	expect(calls).toEqual(["coverage", "polish", "cap"]);
 });
 
+test("outcome keeps all literal observations selectable within a shared request budget", async () => {
+	const state = freshState();
+	const task = registerTask(state, "Verify eight synthetic report controls.");
+	const items = Array.from({ length: 8 }, (_, index) => `Retain passing output for control ${index}.`);
+	state.requirementsApproval = { taskFingerprint: task.fingerprint, items };
+	const code = Array.from({ length: 11 }, (_, index) => ({
+		kind: "code" as const, source: `src/control-${index}.ts`,
+		quote: `export const control${index} = ${index}; /* ${Array.from({ length: 31 }, (_, part) => sha256(`${index}:${part}`)).join(" ")} */`,
+	}));
+	const run = { kind: "execution" as const, quote: `bun test controls.test.ts\n${items.map((_, index) => `PASS control ${index}`).join("\n")}` };
+	const evidence = [...code, run];
+	const result = await observedOutcome({
+		config: boundaryConfig(),
+		judge: (material, questions) => {
+			// A smaller stand-in for the service's bounded context. No evidence may disappear to make it fit.
+			if (Buffer.byteLength(JSON.stringify({ material, questions })) > 64_000) {
+				return Promise.resolve({ ok: false, kind: "unavailable", problem: "the request exceeds the fixture budget" });
+			}
+			expect(asRecord(material)?.["submittedEvidence"]).toEqual(evidence.map((item, index) => ({
+				...item, id: `evidence_${index + 1}`, source: "source" in item ? item.source : null,
+			})));
+			return answeringJudge(Object.fromEntries(questions.map(({ name }) => [name, {
+				label: name.endsWith("_execution") ? "evidence_12" : name.endsWith("_code") ? "evidence_11" : "observed",
+			}]))).judge(material, questions);
+		},
+	}, state, evidence);
+	expect(result.details?.["met"]).toEqual(items);
+	expect(result.details?.["requirements"]).toMatchObject(items.map(requirement => ({
+		requirement, execution: { id: "evidence_12", quote: run.quote }, code: { id: "evidence_11", quote: code.at(-1)?.quote },
+	})));
+});
+
+test("code-only ordinary outcome requires an explicit static basis, not an unverified runtime result", async () => {
+	const state = freshState();
+	const task = registerTask(state, "Set page cap to five and verify pagination at runtime.");
+	const items = ["Set the page cap to five.", "Verify pagination at runtime."];
+	state.requirementsApproval = { taskFingerprint: task.fingerprint, items };
+	const quote = "export const pageCap = 5;";
+	const { deps } = depsFor({
+		requirement_1: { label: "observed" },
+		requirement_1_execution: { label: "not_needed" },
+		requirement_1_code: { label: "evidence_1" },
+		requirement_2: { label: "observed" },
+		requirement_2_execution: { label: "none" },
+		requirement_2_code: { label: "evidence_1" },
+	});
+
+	const result = await observedOutcome(deps, state, [{ kind: "code", quote }]);
+	expect(result.details).toMatchObject({
+		approved: false,
+		met: [items[0]],
+		missing: [items[1]],
+		requirements: [
+			{ execution: { status: "not_needed" }, code: { status: "selected", quote } },
+			{ execution: { status: "none" }, code: { status: "selected", quote } },
+		],
+	});
+});
+
+test("advisory outcome discards a contradiction if the retained observations change during judgment", async () => {
+	const state = freshState();
+	const task = registerTask(state, "Set page cap to five.");
+	state.requirementsApproval = { taskFingerprint: task.fingerprint, items: ["Set page cap to five."] };
+	let current = true;
+	const { deps } = depsFor({
+		requirement_1: () => {
+			current = false;
+			return { label: "deviates" };
+		},
+		requirement_1_execution: { label: "not_needed" },
+		requirement_1_code: { label: "evidence_1" },
+	});
+
+	const result = await observedOutcome(deps, state, [{ kind: "code", quote: "export const pageCap = 10;" }], () => current);
+	expect(result.details?.["kind"]).toBe("stale");
+	expect(result.details?.["defects"]).toBeUndefined();
+	expect(state.submissions).toEqual([]);
+});
+
 describe("T2 - triage decides whether the deeper activities apply (FR-01, FR-02, FR-10)", () => {
 	test("FR-01: a development request registers the task and returns only the narrow topics the judge selected", async () => {
 		const { deps } = depsFor({
@@ -908,6 +988,49 @@ describe("T1 - the flexible consultation (FR-08, FR-09, FR-13)", () => {
 		});
 		expect(outcome.ok).toBe(false);
 		expect(outcome.text).toContain("socket reset");
+	});
+
+	test("choice consult skips reordered alternatives and the same quoted evidence after an inconclusive answer", async () => {
+		const { deps, calls } = depsFor({
+			consult: () => ({ label: "keep", confidence: calls.length === 1 ? 0.4 : 0.96 }),
+		});
+		const state = freshState();
+		const alternatives = [
+			{ label: "keep", meaning: "keep the parser" },
+			{ label: "replace", meaning: "rewrite the parser" },
+		];
+		const profile = { kind: "execution", quote: "profile parser\nHotspot: unknown", source: "parser.log" };
+		const implementation = { kind: "code", quote: "parse(payload)", source: "parser.ts" };
+		const params = { mode: "choice", question: "Keep or replace the parser?", context: "The bottleneck is unclear.", alternatives, evidence: [profile, implementation] };
+
+		const results = createDiagnosticResults();
+		const binding = { scope: undefined, objective: undefined, revision: 0 };
+		const journal = results.begin(binding);
+		const first = await consult(deps, state, params);
+		expect(first.details?.["kind"]).toBe("unclear");
+		const firstId = journal.record("jev_consult", "parser", params, first);
+		const exact = await consult(deps, state, params);
+		const exactId = journal.record("jev_consult", "parser", params, exact);
+		const reordered = {
+			...params,
+			question: `\n ${params.question}\t`,
+			context: `  ${params.context}\n`,
+			alternatives: [{ label: " replace ", meaning: "rewrite the parser\n" }, alternatives[0]],
+			evidence: [implementation, { ...profile, quote: `\n${profile.quote}\n`, source: " parser.log " }, implementation],
+		};
+		const replay = await consult(deps, state, reordered);
+		journal.record("jev_consult", "parser", reordered, replay);
+		expect(replay.details).toMatchObject({ repeated: true, skipped: true });
+		expect(replay.text).not.toContain("finding stands");
+		expect(results.list(binding)).toMatchObject([{ id: firstId, applicability: "current", status: "inconclusive" }]);
+		expect(results.read(exactId, binding)).toMatchObject({ applicability: "historical", status: "not_checked" });
+		expect(calls).toHaveLength(1);
+
+		const freshQuote = "profile parser\nHotspot: allocations in parse; pooling removes 97%";
+		const fresh = await consult(deps, state, { ...params, evidence: [implementation, { ...profile, quote: freshQuote }] });
+		expect(fresh.details).toMatchObject({ label: "keep", confidence: 0.96 });
+		expect(fresh.ok).toBe(true);
+		expect(asRecord(calls[1]?.state)?.["quotes"]).toContain(`[execution parser.log] ${freshQuote}`);
 	});
 });
 
@@ -2389,5 +2512,53 @@ describe("stale answers, uncertain triage and exact submitted content", () => {
 		expect(outcome.ok).toBe(false);
 		expect(asRecord(outcome.details)?.["kind"]).toBe("stale");
 		expect(acceptanceAt(state, "business")).toBeUndefined();
+	});
+
+	test("a state change during the initial plan read prevents a stale judge request", async () => {
+		const artifact = "# Plan\n\n## Collect\nRead the run data.\n";
+		const state = planState("Report coverage", ["Collect run data"]);
+		state.plan = { taskFingerprint: state.task!.fingerprint, planUrl: PLAN_URL, planDigest: sha256(artifact) };
+		const { deps, calls } = depsFor({}, async () => {
+			queueOwnerMessage(state, "A newer owner message");
+			return artifact;
+		});
+		const outcome = await acceptance(deps, state, {
+			aspect: "business",
+			claim: "The report reads the run data.",
+			evidence: [
+				{ kind: "execution", quote: "bun test: 3 pass" },
+				{ kind: "code", quote: "reads the run data" },
+			],
+		});
+		expect(calls).toHaveLength(0);
+		expect(outcome.details?.["kind"]).toBe("stale");
+	});
+
+	test("unchanged artifact bytes cannot approve acceptance when state changes during the final read", async () => {
+		const artifact = "# Plan\n\n## Collect\nRead the run data.\n";
+		const state = planState("Report coverage", ["Collect run data"]);
+		state.plan = { taskFingerprint: state.task!.fingerprint, planUrl: PLAN_URL, planDigest: sha256(artifact) };
+		state.judgeFailures = 1;
+		let reads = 0;
+		const { deps, calls } = depsFor(
+			{ acceptance: { label: "serves_business_need", confidence: 0.95 }, execution_evidence: { probability: 0.95 }, code_evidence: { probability: 0.95 } },
+			async () => {
+				if (++reads === 2) queueOwnerMessage(state, "A newer owner message");
+				return artifact;
+			},
+		);
+		const outcome = await acceptance(deps, state, {
+			aspect: "business",
+			claim: "The report reads the run data.",
+			evidence: [
+				{ kind: "execution", quote: "bun test: 3 pass" },
+				{ kind: "code", quote: "reads the run data" },
+			],
+		});
+		expect(calls).toHaveLength(1);
+		expect(reads).toBe(2);
+		expect(outcome.details?.["kind"]).toBe("stale");
+		expect(acceptanceAt(state, "business")).toBeUndefined();
+		expect(state.judgeFailures).toBe(1);
 	});
 });

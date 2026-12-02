@@ -72,8 +72,11 @@ export function createDiagnosticResults(): DiagnosticResults {
 		for (const [source, digest] of row.sources) if (digestOf(binding.scope?.sources.get(source)) !== digest) return false;
 		return true;
 	};
+	const repeatedConsult = (row: DiagnosticResult): boolean => row.tool === "jev_consult" && row.result.details?.["repeated"] === true;
 	const current = (row: DiagnosticResult, binding: DiagnosticBinding): boolean => {
-		if (!sameScope(row, binding)) return false;
+		if (row.result.details?.["kind"] === "stale" || repeatedConsult(row) || !sameScope(row, binding)) return false;
+		if (row.tool === "jev_consult" &&
+			(row.binding.plan !== binding.plan || row.binding.requirements !== binding.requirements)) return false;
 		if (row.tool === "jev_requirements" && row.result.details?.["approved"] === true) {
 			if (row.binding.requirements !== binding.requirements) return false;
 		} else if (row.tool === "jev_plan_review" && row.result.details?.["planDigest"] !== undefined) {
@@ -90,6 +93,7 @@ export function createDiagnosticResults(): DiagnosticResults {
 	};
 	const keyOf = (row: DiagnosticResult): string => {
 		const input = asRecord(row.input);
+		if (row.tool === "jev_consult") return JSON.stringify([row.tool, row.subject, input]);
 		return JSON.stringify([row.tool, row.subject, input?.["phase"] ?? input?.["action"] ?? input?.["aspect"], asRecord(input?.["part"])?.["index"]]);
 	};
 	const replacedBy = (result: ToolOutcome): boolean => {
@@ -102,6 +106,7 @@ export function createDiagnosticResults(): DiagnosticResults {
 			candidate.subject === row.subject && candidate.binding.work === row.binding.work &&
 			replacedBy(candidate.result) && current(candidate, binding));
 		const reason = replaced ? "A settled outcome supersedes this unavailable attempt."
+			: repeatedConsult(row) ? "No new consultation judgment was made."
 			: !current(row, binding) ? "The objective, work revision, or a bound input is no longer current." : undefined;
 		return { id: row.id, tool: row.tool, subject: row.subject, revision: row.binding.revision,
 			status, applicability: reason === undefined ? "current" : "historical",
@@ -170,13 +175,20 @@ export function createDiagnosticResults(): DiagnosticResults {
 			};
 		},
 		list(binding: DiagnosticBinding) {
-			const seen = new Set<string>();
-			return rows.slice().reverse().flatMap(row => {
+			const latest = new Map<string, DiagnosticResultSummary>();
+			for (let i = rows.length - 1; i >= 0; i -= 1) {
+				const row = rows[i]!;
+				if (repeatedConsult(row)) continue;
 				const key = keyOf(row);
-				if (seen.has(key)) return [];
-				seen.add(key);
-				return [summary(row, binding)];
-			});
+				const previous = latest.get(key);
+				if (previous?.applicability === "current") continue;
+				const entry = summary(row, binding);
+				if (previous === undefined || entry.applicability === "current") {
+					latest.delete(key);
+					latest.set(key, entry);
+				}
+			}
+			return [...latest.values()];
 		},
 		read(id: string, binding: DiagnosticBinding) {
 			const row = rows.find(entry => entry.id === id);

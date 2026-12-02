@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	diagnosticProblems,
 	diagnosticsOf,
@@ -7,6 +10,7 @@ import {
 	scenarioOf,
 	verifyHost,
 } from "./live-smoke";
+import { summarizeToolCalls } from "./workflow-comparison";
 
 const counts = (failed = 0, passed = 0, notChecked = 0) => ({
 	checks: { passed, failed, inconclusive: 0, unavailable: 0, not_checked: notChecked },
@@ -21,6 +25,232 @@ const end = (toolName: string, details: Record<string, unknown>, args: Record<st
 	isError,
 	result: { content: [{ type: "text", text: `${toolName} result` }], details },
 });
+
+test("workflow comparison counts executed mounted and direct diagnostics, but not help or attempted shell text", () => {
+	const mounted = end("bash", { toolCommands: [
+		{ tool: "jev_consult", mode: "help", exitCode: 0 },
+		{ tool: "jev_consult", mode: "execute", exitCode: 0, args: {}, inner: {} },
+		{ tool: "jev_requirements", mode: "execute", exitCode: 2, args: {}, inner: {} },
+		{ tool: "jev_context", mode: "execute", exitCode: 2 },
+	] });
+	const shellError = { ...end("bash", {}, { command: "jev_consult 'broken" }, true), toolCallId: "shell-error" };
+	const direct = end("jev_consult", {});
+	const start = (event: typeof direct) => ({ ...event, type: "tool_execution_start" });
+	expect(summarizeToolCalls([start(mounted), start(shellError), mounted, shellError, start(direct), direct])).toMatchObject({
+		counts: { bash: 2, jev_consult: 2, jev_requirements: 1 },
+		failures: { bash: 1, jev_requirements: 1 },
+		diagnosticCalls: 3,
+		diagnosticFailures: 1,
+		dispatches: { xdev: 0, mounted: 2, direct: 1 },
+	});
+});
+
+test("workflow telemetry separates transport receipts from rejected and unverified attempts", () => {
+	const call = (id: string, name: string, args: Record<string, unknown>, details: Record<string, unknown>, error = false) => [
+		{ type: "tool_execution_start", toolCallId: id, toolName: name, args },
+		{ ...end(name, details, {}, error), toolCallId: id },
+	];
+	const events = [
+		...call("old", "write", { path: "xd://jev_triage" }, { xdev: { tool: "jev_triage", args: {}, inner: {} } }),
+		...call("reject", "write", { path: "xd://jev_triage" }, {}, true),
+		...call("fake", "write", { path: "./xd:/jev_triage" }, {}),
+		...call("direct-reject", "jev_context", {}, {}, true),
+		...call("shell", "bash", { command: "jev_requirements -j 'unclosed" }, {}, true),
+		...call("echo", "bash", { command: "echo 'jev_consult -j {}'" }, {}),
+		...call("eval", "eval", { code: "await tool.jev_acceptance({});" }, {
+			cells: [{ statusEvents: [{ op: "jev_acceptance", chars: 100 }] }],
+		}),
+	];
+	expect(summarizeToolCalls(events)).toMatchObject({
+		diagnosticCalls: 1,
+		diagnostics: { jev_triage: 1 },
+		dispatches: { xdev: 1, mounted: 0, direct: 0 },
+		attempts: {
+			rejected: { jev_triage: 1, jev_requirements: 1, jev_context: 1 },
+			unverified: { jev_acceptance: 1 },
+			evalWithoutReceipt: { jev_acceptance: 1 },
+		},
+	});
+	expect(summarizeToolCalls(events)["counts"]).toEqual({ write: 3, bash: 2, eval: 1, jev_triage: 1 });
+});
+
+function replayFixture(run: (root: string) => void): void {
+	const root = mkdtempSync(join(tmpdir(), "jev-comparison-test-"));
+	try {
+		run(root);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+function saveRun(root: string, arm: string, repeat: number, overrides = {}): string {
+	const runId = `${arm}-slug-r${repeat}`;
+	const dir = join(root, "runs", runId);
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "result.json"), JSON.stringify({
+		runId, arm, repeat, task: "slug", model: "test/model", thinking: "low", maxTimeSeconds: 30,
+		extension: `${arm}/src/index.ts`, extensionFingerprint: (arm === "baseline" ? "a" : "b").repeat(64),
+		delivered: true, elapsedMs: 300, exitCode: 0, timedOut: false, eventCount: 2, workspaceFiles: [],
+		requirements: [], requirementsMet: 0, requirementsTotal: 0, providerErrors: [], toolCalls: { diagnosticCalls: 17 },
+		...overrides,
+	}));
+	writeFileSync(join(dir, "prompt.txt"), "matched slug task\n");
+	return dir;
+}
+
+interface ReplaySummary {
+	model?: string;
+	thinking?: string;
+	extensions: { candidate: { digest: string } };
+	runs: { arm: string; toolReplay: string; toolCalls: { diagnosticCalls: number }; requirements: { pass: boolean }[] }[];
+	comparison?: { pairs: number; requirementsMetDelta: number; requirementsTotalDelta: number };
+	byArm: { candidate: { runs: number } };
+	excludedRuns: Record<string, string>;
+}
+
+function saveJournal(dir: string, model = "model", stopReason = "stop"): void {
+	writeFileSync(join(dir, "events.ndjson"), [
+		JSON.stringify({ type: "session" }),
+		JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", provider: "test", model, stopReason }] }),
+		"",
+	].join("\n"));
+}
+
+function replayCli(root: string, ...args: string[]) {
+	const run = Bun.spawnSync(["bun", new URL("./workflow-comparison.ts", import.meta.url).pathname, "--summarize", root, ...args]);
+	if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+	return run.stdout.toString();
+}
+
+function replay(root: string, ...args: string[]) {
+	replayCli(root, ...args);
+	return JSON.parse(readFileSync(join(root, "summary.json"), "utf8")) as ReplaySummary;
+}
+
+test("offline replay retains historical totals when the event journal is missing or incomplete", () => replayFixture(root => {
+	saveRun(root, "baseline", 1);
+	const partial = saveRun(root, "candidate", 1);
+	writeFileSync(join(partial, "events.ndjson"), '{"type":"session"}\n{"type":"tool_execution_start","toolName":"jev_triage"}\n');
+	writeFileSync(join(root, "manifest-both.json"), JSON.stringify({ model: "unrelated/model" }));
+	const summary = replay(root);
+	expect(summary.runs.map(run => [run.toolReplay, run.toolCalls.diagnosticCalls])).toEqual([["missing", 17], ["partial", 17]]);
+	expect(summary.model).not.toBe("unrelated/model");
+	expect(summary.comparison).toBeUndefined();
+}));
+
+test("offline replay does not replace saved telemetry with a nonterminal journal", () => replayFixture(root => {
+	const dir = saveRun(root, "candidate", 1);
+	writeFileSync(join(dir, "events.ndjson"), '{"type":"session"}\n{"type":"agent_end","isTerminal":false}\n');
+	expect(replay(root).runs[0]).toMatchObject({ toolReplay: "partial", toolCalls: { diagnosticCalls: 17 } });
+}));
+
+test("cached deliverable verdicts are excluded when archived artifacts change", () => replayFixture(root => {
+	const paths = [saveRun(root, "baseline", 1), saveRun(root, "candidate", 1)];
+	for (const dir of paths) {
+		mkdirSync(join(dir, "artifacts"));
+		saveJournal(dir);
+	}
+	const checked = replay(root, "--verify-artifacts");
+	expect(checked.comparison?.pairs).toBe(1);
+	for (const [i, dir] of paths.entries()) writeFileSync(join(dir, "result.json"), JSON.stringify(checked.runs[i]));
+	mkdirSync(join(paths[1]!, "artifacts", "src"));
+	writeFileSync(join(paths[1]!, "artifacts", "src", "slug.ts"), 'export function slugify() { return ""; }');
+	expect(replay(root).comparison).toBeUndefined();
+}));
+
+test("only matched independently checked artifacts contribute to comparison, and green placeholder tests fail verification", () => replayFixture(root => {
+	const generate = (dir: string, meaningful: boolean) => {
+		mkdirSync(join(dir, "artifacts", "src"), { recursive: true });
+		mkdirSync(join(dir, "artifacts", "tests"));
+		writeFileSync(join(dir, "artifacts", "src", "slug.ts"), `
+export const expectedHello = "hello-world";
+export function slugify(input: string) { return input.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase(); }
+process.on("beforeExit", () => console.log("null"));
+`);
+		const cases = [["Hello World", "hello-world"], ["  A  B  ", "a-b"], ["--Already--Slugged--", "already-slugged"], ["", ""]];
+		writeFileSync(join(dir, "artifacts", "tests", "slug.test.ts"), `
+import { test, expect } from "bun:test";
+import { expectedHello, slugify } from "../src/slug";
+${meaningful
+	? `for (const [input, output] of ${JSON.stringify(cases)}) test(JSON.stringify(input), () => expect(slugify(input)).toBe(input === "Hello World" ? expectedHello : output));`
+	: `// slugify("Hello World"); slugify("  A  B  ");
+test("placeholder", () => expect(true).toBe(true));`}
+`);
+	};
+	const baseline = saveRun(root, "baseline", 1);
+	const candidate = saveRun(root, "candidate", 1);
+	const unmatched = saveRun(root, "candidate", 2, { extensionFingerprint: "c".repeat(64) });
+	const failed = saveRun(root, "baseline", 2);
+	const alternate = saveRun(root, "candidate", 3, { thinking: "high" });
+	const changedPrompt = saveRun(root, "candidate", 4);
+	const oldPrompt = saveRun(root, "baseline", 4);
+	writeFileSync(join(changedPrompt, "prompt.txt"), "a different slug task\n");
+	for (const [dir, meaningful] of [[baseline, false], [candidate, true], [unmatched, true], [failed, true],
+		[alternate, true], [changedPrompt, true], [oldPrompt, true]] as const) {
+		generate(dir, meaningful);
+		saveJournal(dir, "model", dir === failed ? "error" : "stop");
+	}
+	writeFileSync(join(root, "manifest-candidate.json"), JSON.stringify({ model: "unrelated/model", extensions: { candidate: { digest: "wrong" } } }));
+	const summary = replay(root, "--verify-artifacts");
+	expect(summary.model).toBe("test/model");
+	expect(summary.thinking).toBe("low");
+	expect(summary.extensions.candidate.digest).toBe("b".repeat(64));
+	expect(summary.comparison).toMatchObject({ pairs: 1, requirementsMetDelta: 1, requirementsTotalDelta: 0 });
+	expect(summary.byArm.candidate.runs).toBe(1);
+	expect(summary.runs.find(run => run.arm === "baseline")?.requirements.at(-1)?.pass).toBe(false);
+	expect(summary.excludedRuns["baseline-slug-r2"]).toContain("no completed model turn");
+	expect(summary.excludedRuns["candidate-slug-r2"]).toContain("no unique run");
+	expect(summary.excludedRuns["candidate-slug-r4"]).toContain("no unique run");
+	saveJournal(failed);
+	const printed = JSON.parse(replayCli(root, "--verify-artifacts")) as { cohorts: { comparison: { pairs: number } }[] };
+	expect(printed.cohorts.map(cohort => cohort.comparison.pairs)).toEqual([1, 1]);
+}));
+
+test("ranges test verification detects a green suite that does not assert endpoint merging", () => replayFixture(root => {
+	const dir = saveRun(root, "candidate", 1, { task: "ranges" });
+	mkdirSync(join(dir, "artifacts", "src"), { recursive: true });
+	mkdirSync(join(dir, "artifacts", "tests"));
+	writeFileSync(join(dir, "artifacts", "src", "ranges.ts"), `
+export function mergeRanges(ranges) {
+	const sorted = [...ranges].sort(([a], [b]) => a - b);
+	const merged = [];
+	for (const [a, b] of sorted) {
+		if (a > b) throw new RangeError();
+		const last = merged.at(-1);
+		if (last && last[1] >= a) last[1] = Math.max(last[1], b);
+		else merged.push([a, b]);
+	}
+	return merged;
+}`);
+	const testPath = join(dir, "artifacts", "tests", "ranges.test.ts");
+	const suite = `
+import { expect, test } from "bun:test";
+import { mergeRanges } from "../src/ranges";
+test("unordered overlaps", () => expect(mergeRanges([[5,7],[1,3],[2,4]])).toEqual([[1,4],[5,7]]));
+test("separate pair", () => expect(mergeRanges([[0,1],[3,4]])).toEqual([[0,1],[3,4]]));
+test("empty", () => expect(mergeRanges([])).toEqual([]));
+test("invalid", () => expect(() => mergeRanges([[2,1]])).toThrow(RangeError));
+`;
+	writeFileSync(testPath, `${suite}\ntest("touching", () => expect(mergeRanges([[1,2],[2,3]])).toBeTruthy());`);
+	expect(replay(root, "--verify-artifacts").runs[0]?.requirements.at(-1)?.pass).toBe(false);
+	writeFileSync(testPath, `${suite}\ntest("touching", () => expect(mergeRanges([[1,2],[2,3]])).toEqual([[1,3]]));`);
+	expect(replay(root, "--verify-artifacts").runs[0]?.requirements.at(-1)?.pass).toBe(true);
+}));
+
+test("range verification scores sorting separately and requires an actual RangeError", () => replayFixture(root => {
+	const dir = saveRun(root, "candidate", 1, { task: "ranges" });
+	mkdirSync(join(dir, "artifacts", "src"), { recursive: true });
+	writeFileSync(join(dir, "artifacts", "src", "ranges.ts"), `
+export function mergeRanges(ranges) {
+	if (ranges.some(([a, b]) => a > b)) throw Object.assign(new Error(), { name: "RangeError" });
+	return [...ranges].sort(([a], [b]) => a - b);
+}
+`);
+	const verdicts = replay(root, "--verify-artifacts").runs[0]?.requirements.map(req => req.pass);
+	expect(verdicts?.[1]).toBe(true);
+	expect(verdicts?.[2]).toBe(false);
+	expect(verdicts?.[5]).toBe(false);
+}));
 
 describe("host event normalization", () => {
 	test("an xdev-routed extension call becomes the logical jev tool", () => {
@@ -62,6 +292,13 @@ describe("host event normalization", () => {
 
 		expect(normalizeHostEvent(raw)).toBe(raw);
 	});
+
+	test("an xdev receipt cannot replace a different write started by the host", () => {
+		const raw = end("write", { xdev: { tool: "jev_triage", args: {}, inner: {} } });
+		const { args: _, ...finished } = raw;
+		const events = [{ ...raw, type: "tool_execution_start", args: { path: "src/slug.ts" } }, finished];
+		expect(verifyHost(scenarioOf("workflow"), events).problems).toContain("no jev_* tool executed: the extension was not loaded or never exercised");
+	});
 });
 
 describe("diagnostic shape", () => {
@@ -101,6 +338,16 @@ describe("host verification", () => {
 		const verdict = verifyHost(scenario, events);
 		expect(verdict.pass).toBe(true);
 		expect(verdict.problems).toEqual([]);
+		const echoed = events.map(event => event.toolName === "bash"
+			? end("bash", {}, { command: 'echo "bun test tests/slug.test.ts"' })
+			: event);
+		expect(verifyHost(scenario, echoed).problems).toContain("the workflow never ran the bun test command");
+		const nativeFailure = events.map(event => event.toolName === "bash"
+			? end("bash", { exitCode: 1 }, event.args)
+			: event);
+		expect(verifyHost(scenario, nativeFailure).problems).toContain("the bun test command failed");
+		const edited = [...events.slice(0, 6), end("edit", {}, { path: "tests/slug.test.ts" }), ...events.slice(6)];
+		expect(verifyHost(scenario, edited).problems).toContain("the workflow never ran the bun test command");
 	});
 
 	test("OMP 19.1 mounted verdicts satisfy the same verification as direct calls", () => {

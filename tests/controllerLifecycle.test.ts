@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createJevController } from "../src/controller.js";
 import { answeringJudge, boundaryConfig, fakeArtifacts, fakeCtx, fakePi, fakeZod, stopEvent, toolDetails, toolResultEvent, until, type FakePi } from "./helpers.js";
 import type { Judge } from "../src/judge.js";
+import { asRecord } from "../src/types.js";
 
 const harness = () => {
 	const pi = fakePi();
@@ -37,6 +38,80 @@ test("issue readback can use a verified host spill but not a clipped result", as
 	await pi.emit("before_agent_start", { reason: "prompt", prompt: "Inspect the tracker issue." }, ctx);
 	expect(await check("0")).toMatchObject({ status: "unverified" });
 	expect(await check("1")).toMatchObject({ status: "filed", url });
+});
+
+test.each(["recovered", "missing", "superseded", "independent"])("a mutating Bash receipt supersedes acceptance before spill I/O (%s)", async mode => {
+	const pi = fakePi();
+	const directory = await fakeArtifacts({ "1.log": `${"x".repeat(900)}\nReport changed and verified` });
+	const observations: string[] = [];
+	let replacement: Promise<unknown> | undefined;
+	const command = "printf new > report.txt; cat report.txt";
+	const ctx = {
+		sessionManager: {
+			getSessionId: () => "spill-race",
+			getArtifactsDir: () => {
+				pi.callCommand("jev-status", "", ctx);
+				observations.push(pi.messages.at(-1)?.content ?? "");
+				if (mode === "superseded" || mode === "independent") {
+					const concurrent = mode === "superseded" ? command : "cat other.txt";
+					replacement = pi.emit("tool_result", toolResultEvent("bash", { command: concurrent }, "Newer verification"), ctx);
+				}
+				return directory;
+			},
+		},
+	};
+	const judge = answeringJudge({
+		coverage: { probability: 0.95 }, item_1: { probability: 0.95 }, requirement_1: { label: "observed" },
+		requirement_1_execution: question => ({ label: question.options?.["evidence_2"] === undefined ? "evidence_1" : "evidence_2" }),
+		requirement_1_code: { label: "not_needed" },
+	});
+	createJevController({ judge: judge.judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+	const request = "Verify the report after updating it.";
+	const outcome = () => pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx).then(toolDetails);
+	await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+	expect(toolDetails(await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx))["approved"]).toBe(true);
+	await pi.emit("tool_result", toolResultEvent("bash", { command: "cat report.txt" }, "Original value"), ctx);
+	expect(await outcome()).toMatchObject({ approved: true });
+	await pi.emit("tool_result", {
+		...asRecord(toolResultEvent("bash", { command }, "x".repeat(768))),
+		details: { meta: { limits: { columnTruncated: { artifactId: mode === "missing" ? "0" : "1" } } } },
+	}, ctx);
+	await replacement;
+	expect(observations).toEqual([expect.stringContaining("Outcome: Not checked.")]);
+	const expected = mode === "missing" ? "[host output incomplete]"
+		: mode === "superseded" ? "Newer verification" : "Report changed and verified";
+	expect(await outcome()).toMatchObject({
+		approved: true, requirements: [{ execution: { quote: expect.stringContaining(expected) } }],
+	});
+});
+
+test.each(["failed batch", "path alias"])("outcome does not cite stale code after a %s", async mode => {
+	const pi = fakePi();
+	const ctx = fakeCtx();
+	const judge = answeringJudge({
+		coverage: { probability: 0.95 }, item_1: { probability: 0.95 }, requirement_1: { label: "observed" },
+		requirement_1_execution: { label: "not_needed" }, requirement_1_code: { label: "evidence_1" },
+	});
+	createJevController({ judge: judge.judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+	const request = "Verify the current report sources.";
+	await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+	expect(toolDetails(await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx))["approved"]).toBe(true);
+	const record = (path: string, content: string) => pi.emit("tool_result", toolResultEvent("write", { path, content }, "Wrote file"), ctx);
+	await record("report.ts", "export const total = 31;");
+	await record("labels.ts", 'export const label = "report";');
+	if (mode === "failed batch") {
+		await pi.emit("tool_result", toolResultEvent("edit", { input: "*** Begin Patch\n[report.ts#1234]\nPUT 1.=1:\n+export const total = 32;\n[notes.ts#5678]\nREM\n*** End Patch" },
+			"Updated report.ts; could not remove notes.ts", true), ctx);
+	} else {
+		await record("./report.ts", "export const total = 32;");
+	}
+	const details = toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx));
+	const saved = toolDetails(await pi.callTool("jev_context", { action: "result", sourceId: details["resultId"] }, ctx));
+	const observations = asRecord(asRecord(saved["result"])?.["input"])?.["observations"];
+	expect(observations).toEqual(mode === "failed batch"
+		? [expect.objectContaining({ quote: expect.stringContaining('label = "report"') })]
+		: [expect.objectContaining({ quote: expect.stringContaining('label = "report"') }),
+			expect.objectContaining({ quote: expect.stringContaining("total = 32;") })]);
 });
 
 test("issue acceptance follows the vetted requirement and requires a run after the last edit", async () => {
@@ -148,6 +223,41 @@ describe("ordinary background effects", () => {
 		await pi.emit("context", { messages: [completed("bg-report")] }, ctx);
 		expect((await inspect(pi, ctx))["revision"]).toBe(2);
 	});
+
+	test.each(["background", "synchronous"])("a late %s mutation from the previous request invalidates verification for the new request", async mode => {
+		const pi = fakePi();
+		const ctx = fakeCtx();
+		const judge = answeringJudge({
+			coverage: { probability: 0.95 }, item_1: { probability: 0.95 },
+			requirement_1: { label: "observed" },
+			requirement_1_execution: { label: "evidence_1" }, requirement_1_code: { label: "not_needed" },
+		});
+		createJevController({ judge: judge.judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+		const register = async (prompt: string) => {
+			await pi.emit("before_agent_start", { reason: "prompt", prompt }, ctx);
+			expect(toolDetails(await pi.callTool("jev_requirements", { items: [{ text: prompt, source: prompt }] }, ctx))["approved"]).toBe(true);
+		};
+		const acceptance = () => pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx).then(toolDetails);
+		const observed = () => pi.emit("tool_result", toolResultEvent("bash", { command: "cat report.txt" }, "total=5"), ctx);
+		await register("Implement headline counts.");
+		const background = launch("old-writer");
+		await pi.emit("tool_call", { ...background, type: "tool_call" }, ctx);
+		expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
+		await register("Implement daily totals.");
+		await pi.emit("tool_result", toolResultEvent("write", { path: "report.txt", content: "total=5" }, "Wrote report.txt"), ctx);
+		await observed();
+		if (mode === "background") {
+			await pi.emit("tool_result", background, ctx);
+			expect(await acceptance()).toMatchObject({ prerequisite: true });
+			await pi.emit("context", { messages: [completed("old-writer")] }, ctx);
+		} else {
+			await pi.emit("tool_result", { ...background, details: {}, content: [{ type: "text", text: "Old report written" }] }, ctx);
+		}
+		expect(await acceptance()).toMatchObject({ missingEvidence: ["execution", "code"] });
+		expect((await inspect(pi, ctx))["pendingEffects"]).toEqual([]);
+		await observed();
+		expect(await acceptance()).toMatchObject({ approved: true });
+	});
 });
 
 test("re-observing the same request while two checks are queued does not stale either", async () => {
@@ -177,6 +287,9 @@ test("re-observing the same request while two checks are queued does not stale e
 	expect(checked[0]).toMatchObject({ verdict: "yes", confidence: 0.98 });
 	expect(checked[1]).toMatchObject({ verdict: "yes", confidence: 0.98 });
 	expect(answers.calls).toHaveLength(2);
+	const inventory = await inspect(pi, ctx);
+	expect(inventory["results"]).toEqual(expect.arrayContaining(checked.map(result =>
+		expect.objectContaining({ id: result["resultId"], applicability: "current" }))));
 });
 
 describe("lean ordinary workflow", () => {
@@ -200,11 +313,18 @@ describe("lean ordinary workflow", () => {
 		expect(judge.calls.map(call => call.questions.map(question => question.name))).toEqual([["coverage", "item_1"]]);
 	});
 
-	test("work done while checks are off does not enter their ledgers", async () => {
+	test.each(["context", "wait"])("work settled via %s while checks are off does not enter their ledgers", async delivery => {
 		const { pi, ctx } = harness();
 		pi.callCommand("jev", "off", ctx);
 		await pi.emit("tool_result", launch("off-job"), ctx);
-		await pi.emit("context", { messages: [completed("off-job")] }, ctx);
+		if (delivery === "context") {
+			await pi.emit("context", { messages: [completed("off-job")] }, ctx);
+		} else {
+			await pi.emit("tool_result", {
+				toolName: "wait", input: {}, isError: false,
+				details: { op: "wait", jobs: [{ id: "off-job", type: "bash", status: "completed", resultText: "Report written" }] },
+			}, ctx);
+		}
 		pi.callCommand("jev", "on", ctx);
 		const state = await inspect(pi, ctx);
 		expect(state["revision"]).toBe(0);
@@ -212,36 +332,229 @@ describe("lean ordinary workflow", () => {
 		expect(state["diagnostics"]).toMatchObject({ work: { not_checked: 0 } });
 	});
 
+	test("late native receipts from an earlier diagnostic mode do not enter the new ledger", async () => {
+		const { pi, ctx } = harness();
+		const before = { ...launch("before-off"), input: { command: "cat result.txt" } };
+		await pi.emit("tool_call", { ...before, type: "tool_call" }, ctx);
+		pi.callCommand("jev", "off", ctx);
+		const during = { ...launch("while-off"), input: { command: "cat result.txt" } };
+		await pi.emit("tool_call", { ...during, type: "tool_call" }, ctx);
+		pi.callCommand("jev", "on", ctx);
+		await pi.emit("tool_result", before, ctx);
+		await pi.emit("tool_result", during, ctx);
+		expect(await inspect(pi, ctx)).toMatchObject({ revision: 0, pendingEffects: [] });
+	});
+
+	test.each(["pending at switch", "launch receipt after switch", "terminal receipt after switch"])(
+		"a mutating command with %s can invalidate new observations without carrying over old diagnostics",
+		async timing => {
+			const pi = fakePi();
+			const ctx = fakeCtx();
+			const judge = answeringJudge({
+				coverage: { probability: 0.95 }, item_1: { probability: 0.95 },
+				requirement_1: { label: "observed" },
+				requirement_1_execution: { label: "evidence_1" }, requirement_1_code: { label: "not_needed" },
+			});
+			createJevController({ judge: judge.judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+			const old = launch("old-mutation");
+			await pi.emit("tool_call", { ...old, type: "tool_call" }, ctx);
+			if (timing === "pending at switch") await pi.emit("tool_result", old, ctx);
+			pi.callCommand("jev", "off", ctx);
+			pi.callCommand("jev", "on", ctx);
+			const request = "Verify the current report.";
+			await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+			expect(toolDetails(await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx))["approved"]).toBe(true);
+			const workBefore = structuredClone(asRecord((await inspect(pi, ctx))["diagnostics"])?.["work"]);
+			const report = (text: string) => pi.emit("tool_result", toolResultEvent("bash", { command: "cat report.txt" }, text), ctx);
+			const outcome = () => pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx).then(toolDetails);
+			await report("Before the old mutation");
+			if (timing === "terminal receipt after switch") {
+				expect(await outcome()).toMatchObject({ approved: true });
+				await pi.emit("tool_result", { ...old, details: {}, content: [{ type: "text", text: "Old job overwrote report" }] }, ctx);
+			} else {
+				if (timing === "launch receipt after switch") await pi.emit("tool_result", old, ctx);
+				expect(await outcome()).toMatchObject({ prerequisite: true });
+				await pi.emit("context", { messages: [completed("old-mutation")] }, ctx);
+			}
+			expect(await outcome()).toMatchObject({ missingEvidence: ["execution", "code"] });
+			expect((await inspect(pi, ctx))["pendingEffects"]).toEqual([]);
+			expect(asRecord((await inspect(pi, ctx))["diagnostics"])?.["work"]).toEqual(workBefore);
+			await report("After the old mutation");
+			expect(await outcome()).toMatchObject({
+				approved: true, requirements: [{ execution: { quote: expect.stringContaining("After the old mutation") } }],
+			});
+		},
+	);
+
+	test("registering the same request does not invalidate a running verification", async () => {
+		const pi = fakePi();
+		const judge = answeringJudge({
+			coverage: { probability: 0.95 }, item_1: { probability: 0.95 },
+			requirement_1: { label: "observed" },
+			requirement_1_execution: { label: "evidence_1" }, requirement_1_code: { label: "not_needed" },
+		});
+		createJevController({ judge: judge.judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+		const ctx = fakeCtx();
+		const request = "Verify that the generated report contains its headline.";
+		const run = { ...launch("before-requirements"), input: { command: "cat report.txt" } };
+		await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+		await pi.emit("tool_call", { ...run, type: "tool_call" }, ctx);
+		await pi.emit("tool_result", run, ctx);
+		expect(toolDetails(await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx))["approved"]).toBe(true);
+		await pi.emit("context", { messages: [{ ...completed("before-requirements"), content: "Headline: summary" }] }, ctx);
+		expect(toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx))).toMatchObject({
+			approved: true, requirements: [{ execution: { quote: expect.stringContaining("Headline: summary") } }],
+		});
+	});
+
 	test("only a terminal verification supplies ordinary outcome evidence, and replay spends no new judge call", async () => {
 		const pi = fakePi();
 		const judge = answeringJudge({
 			coverage: { probability: 0.95 }, item_1: { probability: 0.95 },
 			requirement_1: { label: "observed" },
-			requirement_1_execution: { label: "evidence_2" }, requirement_1_code: { label: "evidence_1" },
+			requirement_1_execution: question => ({ label: question.options?.["evidence_2"] === undefined ? "none" : "evidence_2" }),
+			requirement_1_code: { label: "evidence_1" },
 		});
 		createJevController({ judge: judge.judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
 		const ctx = fakeCtx();
 		const request = "Implement the coverage dashboard";
 		await pi.emit("before_agent_start", { reason: "prompt", prompt: request, systemPrompt: [] }, ctx);
 		await pi.callTool("jev_requirements", { request, items: [{ text: request, source: request }] }, ctx);
-		await pi.emit("tool_result", toolResultEvent("write", { path: "coverage.ts", content: "export const coverage = 100;" }, "Wrote coverage.ts"), ctx);
+		const source = (count: number) => `export const coverage = /* ${"x".repeat(2000)} */ ${count} /* ${"x".repeat(1000)} */;`;
+		await pi.emit("tool_result", toolResultEvent("write", { path: "coverage.ts", content: source(100) }, "Wrote coverage.ts"), ctx);
 		await pi.emit("tool_result", { ...launch("verify"), input: { command: "bun test coverage.test.ts" } }, ctx);
 		const pending = toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx));
 		expect(pending["prerequisite"]).toBeDefined();
-		expect(judge.calls).toHaveLength(1);
-		await pi.emit("context", { messages: [{ ...completed("verify"), content: "2 pass, 0 fail" }] }, ctx);
+		await pi.emit("tool_result", toolResultEvent("write", { path: "coverage.ts", content: source(80) }, "Wrote coverage.ts"), ctx);
+		await pi.emit("context", { messages: [{ ...completed("verify"), content: "2 pass, 0 fail on the original code" }] }, ctx);
+		const staleVerification = toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx));
+		expect(staleVerification).toMatchObject({ approved: false, missing: [request] });
+		const racing = { ...launch("racing"), input: { command: "cat coverage.ts" } };
+		await pi.emit("tool_call", { ...racing, type: "tool_call" }, ctx);
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "printf replacement > coverage.ts" }, ""), ctx);
+		await pi.emit("tool_result", racing, ctx);
+		await pi.emit("context", { messages: [{ ...completed("racing"), content: "output from before the shell write" }] }, ctx);
+		expect(toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx))).toMatchObject({ approved: false, missing: [request] });
+		expect((await inspect(pi, ctx))["pendingEffects"]).toEqual([]);
+		await pi.emit("tool_result", { ...launch("verify-current"), input: { command: "bun test coverage.test.ts" } }, ctx);
+		expect(judge.calls).toHaveLength(3);
+		await pi.emit("context", { messages: [{ ...completed("verify-current"), content: "2 pass, 0 fail" }] }, ctx);
 		const result = toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx));
 		expect(result).toMatchObject({ approved: true, requirements: [{
-			status: "met", code: { quote: expect.stringContaining("export const coverage = 100;") },
+			status: "met", code: { quote: expect.stringContaining("export const coverage =") },
 			execution: { quote: expect.stringContaining("2 pass, 0 fail") },
 		}] });
 		expect(toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx))).toMatchObject({ replayed: true, approved: true });
 		await pi.emit("session_stop", stopEvent(), ctx);
-		expect(judge.calls).toHaveLength(2);
-		await pi.emit("tool_result", toolResultEvent("write", { path: "coverage.ts", content: "export const coverage = 0;" }, "Changed coverage.ts"), ctx);
+		expect(judge.calls).toHaveLength(4);
+		await pi.emit("tool_result", toolResultEvent("write", { path: "coverage.ts", content: source(0) }, "Wrote coverage.ts"), ctx);
 		const changed = toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx));
-		expect(changed["missingEvidence"]).toEqual(["execution"]);
-		expect(judge.calls).toHaveLength(2);
+		expect(changed).toMatchObject({ approved: false, missing: [request] });
+		expect(judge.calls).toHaveLength(5);
+	});
+
+	test("an actively judged outcome is visible as pending only for its own revision", async () => {
+		const pi = fakePi();
+		const ctx = fakeCtx();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const answers = answeringJudge({ coverage: { probability: 0.95 }, item_1: { probability: 0.95 } });
+		const judge: Judge = async (material, questions) => {
+			if (questions.some(question => question.name === "requirement_1")) {
+				started.resolve();
+				await release.promise;
+			}
+			return answers.judge(material, questions);
+		};
+		createJevController({ judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+		const request = "Implement and verify the report count.";
+		await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+		await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx);
+		await pi.emit("tool_result", toolResultEvent("write", { path: "report.ts", content: "export const count = 1;" }, "Wrote report.ts"), ctx);
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "bun test report.test.ts" }, "1 pass, 0 fail"), ctx);
+		const before = structuredClone((await inspect(pi, ctx))["diagnostics"]);
+		const outcome = pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx).then(toolDetails);
+		await started.promise;
+		try {
+			expect(await inspect(pi, ctx)).toMatchObject({ outcome: { status: "pending" }, diagnostics: before });
+			await pi.emit("input", { source: "rpc", text: "/jev-status" }, ctx);
+			pi.callCommand("jev-status", "", ctx);
+			expect(pi.messages.at(-1)?.content).toContain("Outcome: Pending.");
+			await pi.emit("tool_result", toolResultEvent("write", { path: "report.ts", content: "export const count = 2;" }, "Changed report.ts"), ctx);
+			expect((await inspect(pi, ctx))["outcome"]).toBeUndefined();
+			pi.callCommand("jev-status", "", ctx);
+			expect(pi.messages.at(-1)?.content).toContain("Outcome: Not checked.");
+		} finally {
+			release.resolve();
+		}
+		const stale = await outcome;
+		const id = stale["resultId"];
+		expect(stale["kind"]).toBe("stale");
+		expect(typeof id).toBe("string");
+		const history = toolDetails(await pi.callTool("jev_context", { action: "result", sourceId: id }, ctx));
+		expect(history).toMatchObject({ result: {
+			status: "not_checked", applicability: "historical",
+			input: { observations: expect.arrayContaining([expect.objectContaining({ quote: expect.stringContaining("count = 1;") })]) },
+		} });
+	});
+
+	test.each(["manual", "automatic", "shared"])("a read-only background launch supersedes an in-flight %s outcome", async mode => {
+		const pi = fakePi();
+		const ctx = fakeCtx();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const answers = answeringJudge({
+			coverage: { probability: 0.95 }, item_1: { probability: 0.95 },
+			requirement_1: { label: "observed" },
+			requirement_1_execution: { label: "evidence_1" }, requirement_1_code: { label: "not_needed" },
+		});
+		const judge: Judge = async (material, questions) => {
+			if (questions.some(question => question.name === "requirement_1")) {
+				entered.resolve();
+				await release.promise;
+			}
+			return answers.judge(material, questions);
+		};
+		createJevController({ judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+		const request = "Verify report contents.";
+		const acceptance = () => pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx).then(toolDetails);
+		await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+		const requirements = toolDetails(await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx));
+		expect(requirements["approved"]).toBe(true);
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "cat report.txt" }, "Report ready"), ctx);
+		let manual = mode === "manual" ? acceptance() : undefined;
+		try {
+			if (manual === undefined) expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
+			await entered.promise;
+			if (mode === "shared") manual = acceptance();
+			expect((await inspect(pi, ctx))["outcome"]).toEqual({ status: "pending" });
+			await pi.emit("tool_result", { ...launch("new-read"), input: { command: "cat report.txt" } }, ctx);
+		} finally {
+			release.resolve();
+		}
+		if (manual !== undefined) {
+			const stale = await manual;
+			expect(stale).toMatchObject({ kind: "stale" });
+			if (mode === "shared") {
+				const id = /^result-(\d+)$/u.exec(String(stale["resultId"]))?.[1];
+				const previous = toolDetails(await pi.callTool("jev_context", { action: "result", sourceId: `result-${Number(id) - 1}` }, ctx));
+				expect(previous["result"]).toMatchObject({ id: requirements["resultId"], tool: "jev_requirements" });
+				expect(answers.calls).toHaveLength(2);
+			}
+		}
+		const records = async () => (await inspect(pi, ctx))["results"] as Array<{ tool: string; applicability: string; status: string }>;
+		let recorded = false;
+		expect(await until(() => {
+			void records().then(rows => { recorded = rows.some(row => row.tool === "jev_acceptance/outcome"); });
+			return recorded;
+		}, 200)).toBe(true);
+		expect(await records()).toEqual(expect.arrayContaining([
+			expect.objectContaining({ tool: "jev_acceptance/outcome", applicability: "historical", status: "not_checked" }),
+		]));
+		expect((await inspect(pi, ctx))["outcome"]).toBeUndefined();
+		expect(await acceptance()).toMatchObject({ prerequisite: true });
+		await pi.emit("context", { messages: [{ ...completed("new-read"), content: "Report ready" }] }, ctx);
+		expect(await acceptance()).toMatchObject({ approved: true });
 	});
 
 	test("outcome retries an outage but retains its original diagnostic history", async () => {
@@ -276,6 +589,34 @@ describe("lean ordinary workflow", () => {
 			input: { observations: [expect.objectContaining({ kind: "code" }), expect.objectContaining({ kind: "execution" })] },
 			result: { details: { kind: "unavailable" } },
 		});
+	});
+
+	test("automatic outcome can recover from an outage without changing the observation", async () => {
+		const pi = fakePi();
+		const ctx = fakeCtx();
+		const replies: string[] = [];
+		pi.api.appendEntry = (type, entry) => {
+			if (type === "jev.acceptance") replies.push(String(asRecord(asRecord(asRecord(entry)?.["outcome"])?.["details"])?.["kind"] ?? "passed"));
+		};
+		let offline = true;
+		const answers = answeringJudge({
+			coverage: { probability: 0.95 }, item_1: { probability: 0.95 },
+			requirement_1: { label: "observed" },
+			requirement_1_execution: { label: "evidence_1" }, requirement_1_code: { label: "not_needed" },
+		});
+		const judge: Judge = (state, questions) => offline && questions.some(question => question.name === "requirement_1")
+			? Promise.resolve({ ok: false, kind: "unavailable", problem: "offline" }) : answers.judge(state, questions);
+		createJevController({ judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
+		const request = "Verify the current report count.";
+		await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
+		await pi.callTool("jev_requirements", { request, items: [{ text: request, source: request }] }, ctx);
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "cat report.txt" }, "1"), ctx);
+		expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
+		expect(await until(() => replies.length === 1, 200)).toBe(true);
+		offline = false;
+		expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
+		expect(await until(() => replies.length === 2, 200)).toBe(true);
+		expect(replies).toEqual(["unavailable", "passed"]);
 	});
 
 	test("automatic completion does not publish a status strip, notice or transcript message", async () => {
@@ -321,6 +662,8 @@ describe("lean ordinary workflow", () => {
 		expect(pi.messages).toEqual([]);
 		pi.callCommand("jev-status", "", ctx);
 		expect(pi.messages[0]?.content).toContain("Outcome: Findings");
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "cat headlines.txt" }, "1"), ctx);
+		expect(await pi.emit("context", { messages: [] }, ctx)).toEqual([undefined]);
 		const newRequest = "Implement daily totals";
 		await start(newRequest);
 		expect(await pi.emit("context", { messages: [] }, ctx)).toEqual([undefined]);
