@@ -342,7 +342,7 @@ function fixtureResponse(id: CaseId, { state, questions }: SdkRequest) {
 function consultDecision(outcome: Pick<ToolOutcome, "ok" | "details">): Decision {
 	const details = outcome.details;
 	const decision = details?.["verdict"] ?? details?.["label"] ?? details?.["level"];
-	const nearestLevel = details?.["level"];
+	const nearestLevel = details?.["nearestLevel"] ?? details?.["level"];
 	return {
 		status: outcome.ok ? "passed" : activityVerdict(outcome).status,
 		...(outcome.ok && (typeof decision === "number" || typeof decision === "string") ? { decision } : {}),
@@ -411,6 +411,31 @@ async function runInputs() {
 }
 
 type OutcomeExport = { id: CaseId; outcomeInput: OutcomeInput; observed?: ToolOutcome };
+function matchesOutcomeRequest(receipt: Receipt, material: unknown, questions: readonly JudgeQuestion[]): boolean {
+	const matches = (items: readonly JudgeQuestion[]) =>
+		sha256(JSON.stringify({ state: material, questions: buildQuestions(items), model: receipt.request.model })) === receipt.requestDigest;
+	if (matches(questions)) return true;
+	// Version 1 receipts may predate descriptive evidence options. Only those option
+	// descriptions can differ; material, instructions, candidate IDs and their order must match.
+	const evidence = asRecord(material)?.["submittedEvidence"];
+	if (!Array.isArray(evidence)) return false;
+	const byId = new Map(evidence.map(asRecord).map(item => [item?.["id"], item]));
+	const historical = (firstLine: boolean) => questions.map(question => {
+		const planned = question.name === "task_basis" || question.name === "integration_basis";
+		if ((!planned && !/^requirement_\d+_(?:code|execution)$/u.test(question.name)) || question.options === undefined) return question;
+		return { ...question, options: Object.fromEntries(Object.entries(question.options).map(([id, meaning]) => {
+			const item = byId.get(id);
+			if (item === undefined) return [id, meaning];
+			const { kind, source, quote } = item;
+			if (firstLine && typeof quote === "string") {
+				const heading = quote.split("\n", 1)[0]!.trim();
+				return [id, `${kind}: ${heading || source || id}`.slice(0, 180)];
+			}
+			return [id, planned ? source ?? `numbered ${kind} observation ${id}` : `${kind} observation ${id} in submittedEvidence`];
+		})) };
+	});
+	return matches(historical(true)) || matches(historical(false));
+}
 async function replayReport(path: string) {
 	const report = await Bun.file(path).json();
 	if (report?.formatVersion !== 1 || !Array.isArray(report.receipts) || !Array.isArray(report.planned) || !Array.isArray(report.unplanned)) {
@@ -438,7 +463,7 @@ async function replayReport(path: string) {
 		const missingStages: string[] = [];
 		const outcome = await observedOutcome({ config: DEFAULT_CONFIG, readArtifact, judge: async (material, questions) => {
 			const receipt = pending.shift();
-			if (receipt === undefined || sha256(JSON.stringify({ state: material, questions: buildQuestions(questions), model: receipt.request.model })) !== receipt.requestDigest) {
+			if (receipt === undefined || !matchesOutcomeRequest(receipt, material, questions)) {
 				missingStages.push(questions[0]?.name ?? "unidentified_question");
 				return unavailable;
 			}

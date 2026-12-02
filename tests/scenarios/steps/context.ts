@@ -837,9 +837,19 @@ given("an outcome check could not reach the judge and returned a result ID", asy
 	w.readId = first["resultId"] as string;
 });
 
-when("the judge recovers and the same work passes outcome acceptance", async value => {
+when("the judge recovers", value => {
+	setup(value).offline = false;
+});
+
+then("requesting outcome again on unchanged evidence returns the same unavailable result", async value => {
 	const w = setup(value);
-	w.offline = false;
+	expect(toolDetails(await w.pi!.callTool("jev_acceptance", { aspect: "outcome" }, w.ctx)))
+		.toMatchObject({ kind: "unavailable", resultId: w.readId, replayed: true });
+});
+
+when("fresh verification is observed and outcome acceptance passes", async value => {
+	const w = setup(value);
+	await w.pi!.emit("tool_result", toolResultEvent("bash", { command: "bun test report.test.ts" }, "2 pass, 0 fail"), w.ctx);
 	const passed = toolDetails(await w.pi!.callTool("jev_acceptance", { aspect: "outcome" }, w.ctx));
 	expect(passed["approved"]).toBe(true);
 	expect(typeof passed["resultId"]).toBe("string");

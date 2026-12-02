@@ -1030,8 +1030,10 @@ then("no additional judge request is made", value => {
 
 then("the original inconclusive result remains the current diagnostic", async value => {
 	const world = setup(value);
-	expect(toolDetails(world.results["second"])).toMatchObject({ repeated: true, skipped: true });
 	const original = toolDetails(world.results["first"])["resultId"];
+	expect(toolDetails(world.results["second"])).toMatchObject({
+		resultId: original, replayed: true, kind: "unclear", verdict: "unsettled",
+	});
 	expect((await observe(world))["results"]).toEqual(expect.arrayContaining([
 		expect.objectContaining({ id: original, applicability: "current", status: "inconclusive" }),
 	]));

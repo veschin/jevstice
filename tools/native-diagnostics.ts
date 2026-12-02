@@ -163,7 +163,11 @@ function start(out: string, name: string, injected: boolean, omp: string, judge?
 				return { index, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } };
 			});
 			const id = `fixture-${++generation}`;
-			log(join(dir, "model.jsonl"), { id, step });
+			const outcomeMessages = (input.messages ?? []).flatMap((message: Frame) => {
+				const content = typeof message.content === "string" ? message.content : text(message);
+				return content.includes("Outcome: ") ? [{ role: message.role, content }] : [];
+			});
+			log(join(dir, "model.jsonl"), { id, step, outcomeMessages });
 			const chunk = (delta: object, finish_reason: string | null) => `data: ${JSON.stringify({
 				id, object: "chat.completion.chunk", created: 1, model: "script", choices: [{ index: 0, delta, finish_reason }],
 			})}\n\n`;
@@ -306,8 +310,8 @@ async function main(): Promise<void> {
 	if (args[1] !== undefined) mkdirSync(out, { mode: 0o700 });
 	const omp = ompVersion(out);
 	const reports: Record<string, unknown> = {};
-	const native = async (name: string, injected: boolean, exercise: (host: NativeHost) => Promise<void>): Promise<void> => {
-		const host = start(out, name, injected, omp);
+	const native = async (name: string, injected: boolean, exercise: (host: NativeHost) => Promise<void>, judge?: Judge): Promise<void> => {
+		const host = start(out, name, injected, omp, judge);
 		try {
 			await exercise(host);
 		} catch (error) {
@@ -331,12 +335,13 @@ async function main(): Promise<void> {
 				assert.match(details.resultId, /^result-\d+$/);
 				return context(`current-${label}`, details.resultId);
 			})),
-			[context("overlap-list")], [write("write-A", "A")], [consult("stale"), mutate],
+			[context("overlap-list")], [{ ...consult("first"), id: "unchanged-first" }],
+			[write("write-A", "A")], [consult("stale"), mutate],
 			async () => {
 				const { details } = await host.tool("stale", "jev_consult");
 				assert.match(details.resultId, /^result-\d+$/);
 				return [context("stale-result", details.resultId)];
-			}, "Token checks completed.");
+			}, [{ ...consult("first"), id: "changed-first" }], "Token checks completed.");
 		assert.match((await host.tool("help")).output, /jev_consult/);
 		await Promise.all([host.start("first"), host.start("second")]);
 		// Tool start order does not determine which mounted command acquires the diagnostic lock.
@@ -382,9 +387,19 @@ async function main(): Promise<void> {
 		const { details: staleLookup } = await host.tool("stale-result", "jev_context");
 		assert.equal(staleLookup.result.status, "not_checked");
 		assert.equal(staleLookup.result.applicability, "historical");
+		const { details: repeated } = await host.tool("unchanged-first", "jev_consult");
+		assert.equal(repeated.resultId, ids[0]);
+		assert.equal(repeated.replayed, true);
+		assert.equal(repeated.verdict, "yes");
+		const { details: fresh } = await host.tool("changed-first", "jev_consult");
+		assert.notEqual(fresh.resultId, ids[0]);
+		const dispatches = readFileSync(join(host.workspace, "../judge.jsonl"), "utf8").trim().split("\n")
+			.map(line => JSON.parse(line) as Frame).filter(row => row.phase === "entered" && row.id === "first");
+		assert.equal(dispatches.length, 2, "Only the original and changed consultation may dispatch");
 		assert.equal(staleLookup.result.revision, submitted.state.workRevision);
 		await host.finish(turn);
 		reports["overlap"] = { current: ids, replies, overlap: "native_tool_calls", judgeDispatch: "serialized", judgeOrder,
+			unchangedConsultationReused: repeated.resultId, freshConsultation: fresh.resultId, firstConsultationDispatches: dispatches.length,
 			changedBinding: "native work revision (value.txt A → B)", stale: discarded.details,
 			staleRecord: { applicability: staleLookup.result.applicability, revision: staleLookup.result.revision } };
 	});
@@ -407,7 +422,7 @@ async function main(): Promise<void> {
 			[context("current-A")], [oldVerification], [context("pending-A")],
 			async () => {
 				await until("background verifier read A", () => existsSync(observed) && readFileSync(observed, "utf8") === "A" ? true : undefined);
-				return [write("write-B", "B")];
+				return [{ id: "bash-write-B", name: "bash", args: { command: "printf 'B\\n' > value.txt" } }];
 			},
 			async () => {
 				const { details } = await host.tool("outcome-A", "jev_acceptance");
@@ -436,8 +451,8 @@ async function main(): Promise<void> {
 		assert.match(old, /old:A/);
 		const { details: oldOnly } = await host.tool("outcome-old-only", "jev_acceptance");
 		assert.equal(oldOnly.approved, false);
-		assert(oldOnly.missingEvidence?.includes("execution") || oldOnly.requirements?.some((item: Frame) =>
-			item.status === "missing" && item.execution?.status === "none"), "A passing background receipt from revision A cannot establish B");
+		assert(oldOnly.missingEvidence?.includes("execution"),
+			"Neither the old write receipt nor A's late verifier can establish B");
 		assert.match((await host.tool("read-B")).output, /^B\s*$/);
 		const { details: pendingOutcome, output: pendingOutput } = await host.tool("pending-outcome-B", "jev_context");
 		assert.equal(pendingOutcome.outcome?.status, "pending");
@@ -446,6 +461,8 @@ async function main(): Promise<void> {
 		assert(newInput.state.submittedEvidence.some((item: Frame) => item.quote === "Succeeded: bash cat value.txt\ncat value.txt\nB\n"),
 			"Expected B in the current numbered observations");
 		assert(!JSON.stringify(newInput.state.submittedEvidence).includes("old:A"), "Old A must not be selectable as current evidence");
+		assert(!newInput.state.submittedEvidence.some((item: Frame) => item.kind === "code" && item.quote.includes("\nA\n")),
+			"A Bash overwrite must retire the original native write receipt");
 		second.release();
 		const { details: currentB } = await host.tool("outcome-B", "jev_acceptance");
 		assert.equal(currentB.approved, true);
@@ -455,6 +472,13 @@ async function main(): Promise<void> {
 		assert.equal(settledOutcome.outcome?.approved, true);
 		await automatic.entered();
 		const finish = await host.finish(turn);
+		const modelFrames = readFileSync(join(host.workspace, "../model.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as Frame);
+		const modelOutcomes = modelFrames.flatMap(frame => frame.outcomeMessages as Frame[]);
+		assert(modelOutcomes.some(message => message.role === "tool" && message.content.includes("Outcome: Pending.")),
+			"Pending from mounted context must be delivered to the real model interface");
+		assert(modelOutcomes.some(message => message.role !== "tool" && message.content.includes("Outcome: Passed.")
+			&& message.content.includes(`Jev result: ${currentB.resultId}`)),
+			"The model feedback must carry the same settled outcome as mounted context");
 		assert.equal(finish.sessionSettled, true);
 		assert.equal(readFileSync(join(host.workspace, "value.txt"), "utf8"), "B\n");
 		const pendingStatus = await host.status();
@@ -466,19 +490,274 @@ async function main(): Promise<void> {
 		assert.match(outage, /Outcome: Unavailable/i);
 		reports["outcome"] = { current: current.resultId, historical: historical.result.applicability, statusSequence: ["Pending", "Unavailable"],
 			mountedContext: { pending: pendingOutcome.outcome, settled: settledOutcome.outcome },
-			currentAfterEdit: currentB.resultId, settledBeforeRelease: true, backgroundJob: launched.async.jobId, oldVerificationRejected: true };
+			currentAfterEdit: currentB.resultId, settledBeforeRelease: true, backgroundJob: launched.async.jobId,
+			oldVerificationRejected: true, modelSawPendingAndCurrent: true };
 	});
 	await native("no-key", false, async host => {
 		const turn = await host.prompt("Check the fixture token and write value.txt.", [jev("help", "jev_consult", "--help")],
-			[consult("no-key")], [jev("context-help", "jev_context", "--help")], [context("unavailable")], [write("write-D", "D")], "The native write completed.");
+			[consult("no-key")], [{ ...consult("no-key"), id: "repeated-no-key" }],
+			[jev("context-help", "jev_context", "--help")], [context("unavailable")], [write("write-D", "D")], "The native write completed.");
 		const reply = await host.tool("no-key", "jev_consult");
 		assert.equal(reply.details.kind, "unavailable");
 		assert.match(reply.output, /key/i);
+		const { details: repeated } = await host.tool("repeated-no-key", "jev_consult");
+		assert.equal(repeated.resultId, reply.details.resultId);
+		assert.equal(repeated.kind, "unavailable");
+		assert.equal(repeated.replayed, true);
 		const { details } = await host.tool("unavailable", "jev_context");
 		assert(details.results.some((row: Frame) => row.id === reply.details.resultId && row.status === "unavailable" && row.applicability === "current"));
 		assert.equal((await host.finish(turn)).sessionSettled, true);
 		assert.equal(readFileSync(join(host.workspace, "value.txt"), "utf8"), "D\n");
 		reports["no-key"] = { unavailable: reply.details.resultId, nativeWriteCompleted: true };
+	});
+	await native("local-source", true, async host => {
+		const path = "value.txt";
+		const a = "version=A";
+		const b = "version=B-updated";
+		writeFileSync(join(host.workspace, path), `${a}\n`);
+		const fileRead = (id: string): Call => ({ id, name: "read", args: { path } });
+		const fact = (id: string, quote: string) => jev(id, "jev_fact_check", {
+			artifact: quote, claims: [{ quote, statement: quote, evidence: [{ source: path, quote }] }],
+		});
+		const turn = await host.prompt("Fact-check the current version in value.txt.",
+			[fileRead("native-read-A")], [fact("fact-A", a)],
+			[{ id: "overwrite-source", name: "bash", args: { command: `printf '%s\\n' '${b}' > ${path}` } }],
+			[fact("fact-stale", a)], [fileRead("native-read-B")], [fact("fact-B", b)], "The current version is B.");
+		const verdict = async (id: string) => (await host.tool(id, "jev_fact_check")).details.claims[0].verdict;
+		assert.equal(await verdict("fact-A"), "supported");
+		assert.equal(await verdict("fact-stale"), "unverified_excerpt");
+		assert.equal(await verdict("fact-B"), "supported");
+		await host.finish(turn);
+		reports["local-source"] = { oldExcerpt: "unverified_excerpt", freshExcerpt: "supported" };
+	}, async (_state, questions) => ({
+		ok: true,
+		answers: questions.map(q => ({
+			name: q.name, mode: q.mode, confidence: 1,
+			label: q.name === "coverage" ? "complete" : q.name === "objective" ? "answered"
+				: q.name.startsWith("fact_") ? "supported" : "relevant",
+		})),
+	}));
+	await native("failed-verification", true, async host => {
+		const request = "Implement the quota check and verify that it passes.";
+		const turn = await host.prompt(request,
+			[jev("requirements", "jev_requirements", { items: [{ text: request, source: request }] })],
+			[{ id: "failed-command", name: "bash", args: { command: "printf 'quota verification failed\\n'; false" } }],
+			[jev("outcome", "jev_acceptance", { aspect: "outcome" })], "The command failed; the outcome is inconclusive.");
+		assert.equal((await host.tool("requirements", "jev_requirements")).details.approved, true);
+		const { details, output } = await host.tool("outcome", "jev_acceptance");
+		assert.equal(details.approved, false);
+		assert.deepEqual(details.defects, []);
+		assert.equal(details.requirements[0].label, "observed");
+		assert.equal(details.requirements[0].status, "unresolved");
+		assert.equal(details.requirements[0].candidateExecution.status, "unconfirmed");
+		assert.match(output, /Inspect the existing evidence_1/iu);
+		assert.equal((await host.finish(turn)).sessionSettled, true);
+		const status = await host.status();
+		assert.match(status, /Outcome: Inconclusive\./iu);
+		assert(status.includes(`Jev result: ${details.resultId}`));
+		const dispatches = readFileSync(join(host.workspace, "../judge.jsonl"), "utf8").trim().split("\n")
+			.map(line => JSON.parse(line) as Frame).filter(row => row.phase === "entered" && row.id === "outcome-without-verification");
+		assert.equal(dispatches.length, 1, "Completion must not repeat the same inconclusive judgment");
+		reports["failed-verification"] = { resultId: details.resultId, falseConfirmation: false, confirmedDefect: false, next: details.requirements[0].next };
+	});
+	for (const failed of [true, false]) await native(failed ? "unconfirmed-citation" : "unconfirmed-successful-citation", true, async host => {
+		const request = "Implement pagination with a five-result limit.";
+		const turn = await host.prompt(request,
+			[jev("requirements", "jev_requirements", { items: [{ text: request, source: request }] })],
+			[write("implementation", "const pageCap = readCap();")],
+			[{ id: "command", name: "bash", args: { command: failed ? "printf 'expected: 5; actual: 6\\n'; false" : "printf 'pagination returned rows\\n'" } }],
+			[jev("outcome", "jev_acceptance", { aspect: "outcome" })], "The execution citation is unconfirmed.");
+		assert.equal((await host.tool("requirements", "jev_requirements")).details.approved, true);
+		const { details, output } = await host.tool("outcome", "jev_acceptance");
+		assert.deepEqual(details.defects, []);
+		assert.deepEqual(details.missing, []);
+		assert.deepEqual(details.unresolved, [request]);
+		assert.equal(details.requirements[0].candidateExecution.confidence, 0.56);
+		const next = `Inspect the existing ${details.requirements[0].candidateExecution.id}`;
+		assert.equal(details.requirements[0].localFailure !== undefined, failed);
+		assert.match(output, /Next: Inspect the existing evidence_\d+/u);
+		assert.match(output, /citation confidence 0\.56 below 0\.60/iu);
+		assert.equal((await host.finish(turn)).sessionSettled, true);
+		const status = await host.status();
+		assert.match(status, /Outcome: Inconclusive\./iu);
+		assert(status.includes(`Jev result: ${details.resultId}`));
+		assert(status.includes(next));
+		const frames = readFileSync(join(host.workspace, "../model.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as Frame);
+		assert(frames.some(frame => frame.outcomeMessages.some((message: Frame) =>
+			message.content.includes(`Jev result: ${details.resultId}`) && message.content.includes("citation confidence") &&
+			message.content.includes(next))));
+		reports[failed ? "unconfirmed-citation" : "unconfirmed-successful-citation"] = {
+			resultId: details.resultId, falseDefect: false, citation: 0.56, modelSawCurrent: true, next: details.requirements[0].next,
+		};
+	}, async (material, questions) => {
+		const evidence = (material as Frame).submittedEvidence as Frame[] | undefined;
+		return { ok: true, answers: questions.map(q => ({
+			name: q.name, mode: q.mode, probability: 0.99,
+			confidence: q.name.endsWith("_execution") ? 0.56 : 0.99,
+			label: q.name === "requirement_1" ? "deviates"
+				: evidence?.find(item => q.name.endsWith(`_${item.kind}`))?.id,
+		})) };
+	});
+	await native("exit-status-only", true, async host => {
+		const request = "Implement pagination with a five-result limit.";
+		const turn = await host.prompt(request,
+			[jev("requirements", "jev_requirements", { items: [{ text: request, source: request }] })],
+			[{ id: "silent-failure", name: "bash", args: { command: "false" } }],
+			[jev("outcome", "jev_acceptance", { aspect: "outcome" })], "Only a failed invocation was observed.");
+		assert.equal((await host.tool("requirements", "jev_requirements")).details.approved, true);
+		const { details, output } = await host.tool("outcome", "jev_acceptance");
+		const receipt = host.frames.find(frame => frame.type === "tool_execution_end" && frame.toolCallId === "silent-failure");
+		assert.equal(receipt?.isError, true);
+		assert.match(text(receipt?.result), /\[exit code 1\]/u);
+		assert.deepEqual(details.defects, []);
+		assert.deepEqual(details.unresolved, [request]);
+		assert.equal(details.requirements[0].label, "deviates");
+		assert.equal(details.requirements[0].candidateExecution.status, "unconfirmed");
+		assert.equal(details.requirements[0].localFailure.id, "evidence_1");
+		assert.match(output, /only an exit status/iu);
+		assert.match(output, /Next: Inspect the existing evidence_1/iu);
+		assert.equal((await host.finish(turn)).sessionSettled, true);
+		const status = await host.status();
+		assert.match(status, /Outcome: Inconclusive\./iu);
+		assert(status.includes(`Jev result: ${details.resultId}`));
+		reports["exit-status-only"] = { resultId: details.resultId, falseDefect: false, next: details.requirements[0].next };
+	}, async (_material, questions) => ({
+		ok: true,
+		answers: questions.map(q => ({
+			name: q.name, mode: q.mode, probability: 0.99, confidence: 0.99,
+			label: q.name === "requirement_1" ? "deviates"
+				: q.name.endsWith("_execution") ? "evidence_1" : q.name.endsWith("_code") ? "not_needed" : undefined,
+		})),
+	}));
+	await native("outage-reuse", true, async host => {
+		const request = "Implement the report and verify its current output.";
+		const outcome = (id: string) => jev(id, "jev_acceptance", { aspect: "outcome" });
+		const bash = (id: string, command: string): Call => ({ id, name: "bash", args: { command } });
+		const turn = await host.prompt(request,
+			[jev("requirements", "jev_requirements", { items: [{ text: request, source: request }] })],
+			[bash("check-A", "printf 'A\\n'")], [outcome("outage")], [outcome("unchanged")],
+			[bash("check-B", "printf 'B\\n'")], [outcome("fresh")], async () => {
+				const { details } = await host.tool("outage", "jev_acceptance");
+				return [context("old-outage", details.resultId)];
+			}, "The new observation was checked.");
+		assert.equal((await host.tool("requirements", "jev_requirements")).details.approved, true);
+		const { details: unavailable } = await host.tool("outage", "jev_acceptance");
+		const { details: unchanged } = await host.tool("unchanged", "jev_acceptance");
+		const { details: fresh } = await host.tool("fresh", "jev_acceptance");
+		assert.equal((await host.finish(turn)).sessionSettled, true);
+		assert.equal(unavailable.kind, "unavailable");
+		assert.equal(unchanged.resultId, unavailable.resultId);
+		assert.equal(unchanged.replayed, true);
+		assert.equal(fresh.approved, true);
+		assert.notEqual(fresh.resultId, unavailable.resultId);
+		const status = await host.status();
+		assert(status.includes(`Jev result: ${fresh.resultId}`));
+		const { details: history } = await host.tool("old-outage", "jev_context");
+		assert.equal(history.result.id, unavailable.resultId);
+		assert.equal(history.result.status, "unavailable");
+		assert.equal(history.result.applicability, "historical");
+		const dispatches = readFileSync(join(host.workspace, "../judge.jsonl"), "utf8").trim().split("\n")
+			.map(line => JSON.parse(line) as Frame).filter(row => row.phase === "entered" && (row.id === "outcome-A" || row.id === "outcome-B"));
+		assert.deepEqual(dispatches.map(row => row.id), ["outcome-A", "outcome-B"]);
+		reports["outage-reuse"] = { unchangedDispatches: 0, freshDispatches: 1, unavailable: unavailable.resultId, current: fresh.resultId };
+	}, async (material, questions) => {
+		const evidence = (material as Frame).submittedEvidence as Frame[] | undefined;
+		const current = evidence?.find(item => item.kind === "execution" && item.quote.endsWith("\nB\n"));
+		if (!current && evidence?.some(item => item.quote.endsWith("\nA\n"))) {
+			return { ok: false, kind: "unavailable", problem: "Fixture judge outage" };
+		}
+		return { ok: true, answers: questions.map(q => ({
+			name: q.name, mode: q.mode, probability: 0.99, confidence: 0.99,
+			label: q.name === "requirement_1" ? "observed"
+				: q.name.endsWith("_execution") ? current?.id
+				: q.name.endsWith("_code") ? "not_needed" : undefined,
+		})) };
+	});
+	for (const planCase of ["plan-freshness", "component-only-integration", "independent-integration"]) await native(planCase, true, async host => {
+		const stalePlan = planCase === "plan-freshness";
+		const request = "Implement the report and verify its current output.";
+		const plan = "local://report-plan.md";
+		const section = "## Report\nRun the report and verify the output is ready.";
+		const savePlan = (id: string, content: string): Call => ({ id, name: "write", args: { path: plan, content } });
+		const evidence = [{ kind: "user", quote: request }];
+		const review = (id: string, args: Frame) => jev(id, "jev_plan_review", { ...args, evidence });
+		const sharedPrefix = planCase === "independent-integration" ? `true '${"same-".repeat(45)}'; ` : "";
+		const turn = await host.prompt(request,
+			[jev("requirements", "jev_requirements", { items: [{ text: request, source: request }] })],
+			[savePlan("write-plan-A", `${section}\n`)],
+			[review("outline", { phase: "outline", steps: [{ id: "report", summary: "Verify the report output.", requirement: request }] })],
+			[review("detail", { phase: "detail", plan, topic: { id: "report", section, paths: ["report.ts"], requirement: request } })],
+			[review("finalize", { phase: "finalize", plan })],
+			...(stalePlan ? [
+				[savePlan("write-plan-B", `${section}\nChanged: accept unverified output.\n`)],
+				[{ id: "verify", name: "bash", args: { command: "printf 'ready\\n'" } }],
+			] : [
+				[{ id: "component", name: "bash", args: { command: `${sharedPrefix}printf 'component:4\\n'` } }],
+				[{ id: "failed-check", name: "bash", args: { command: planCase === "independent-integration"
+					? "printf 'lint cache unavailable\\n'; false" : "printf 'batch:6; expected 4\\n'; false" } }],
+				...(planCase === "independent-integration" ? [[{ id: "joint-pass", name: "bash", args: { command: `${sharedPrefix}printf 'batch:4; expected 4\\n'` } }]] : []),
+			]),
+			[jev("outcome", "jev_acceptance", { aspect: "outcome" })], async () => {
+				const { details } = await host.tool("outcome", "jev_acceptance");
+				return [context("plan-result", details.resultId)];
+			}, planCase === "independent-integration" ? "The independent joint check passed." : "The observations did not establish the integrated result.");
+		const finalized = await host.tool("finalize", "jev_plan_review");
+		assert.equal(finalized.details.planDigest, Bun.CryptoHasher.hash("sha256", `${section}\n`, "hex"), finalized.output);
+		const { details, output } = await host.tool("outcome", "jev_acceptance");
+		const { details: lookup } = await host.tool("plan-result", "jev_context");
+		assert.equal((await host.finish(turn)).sessionSettled, true);
+		const status = await host.status();
+		const dispatches = readFileSync(join(host.workspace, "../judge.jsonl"), "utf8").trim().split("\n")
+			.map(line => JSON.parse(line) as Frame).filter(row => row.phase === "entered" &&
+				(row.state?.check === "plan_task" || row.state?.check === "integrated_review"));
+		if (stalePlan) {
+			assert.equal(details.kind, "stale");
+			assert.match(output, /plan artifact is missing or changed/iu);
+			assert.match(output, /Next: inspect the current plan artifact/iu);
+			assert.equal(lookup.result.applicability, "historical");
+			assert.match(status, /Outcome: Not checked\./iu);
+			assert.equal(dispatches.length, 0);
+			reports["plan-freshness"] = { resultId: details.resultId, stalePlanDispatches: 0, sessionSettled: true };
+		} else if (planCase === "component-only-integration") {
+			assert.equal(details.overall.status, "inconclusive");
+			assert.equal(details.overall.label, "observed");
+			assert.equal(details.overall.candidateBasis.status, "unconfirmed");
+			assert.equal(details.overall.candidateBasis.id, details.tasks[0].basis[0].id);
+			assert.match(details.overall.localFailure.quote, /batch:6; expected 4/u);
+			assert.match(output, /reused task evidence/iu);
+			assert(status.includes(details.overall.next) && status.includes(`Jev result: ${details.resultId}`));
+			assert.equal(lookup.result.applicability, "current");
+			assert.deepEqual(dispatches.map(row => row.state.check), ["plan_task", "integrated_review"]);
+			reports["component-only-integration"] = { resultId: details.resultId, falseConfirmation: false, next: details.overall.next };
+		} else {
+			assert.equal(details.overall.status, "approved");
+			assert.notEqual(details.overall.basis.id, details.tasks[0].basis[0].id);
+			assert.match(details.overall.basis.quote, /batch:4; expected 4/u);
+			assert.equal(lookup.result.applicability, "current");
+			assert.deepEqual(dispatches.map(row => row.state.check), ["plan_task", "integrated_review"]);
+			const integrated = dispatches.at(-1)!;
+			const componentId = details.tasks[0].basis[0].id;
+			const integratedId = details.overall.basis.id;
+			const quotes = (integrated.state.submittedEvidence as Frame[]).filter(item => item.id === componentId || item.id === integratedId);
+			assert.equal(new Set(quotes.map(item => item.quote.split("\n", 1)[0])).size, 1, "The native command headings must collide");
+			const options = (integrated.questions as JudgeQuestion[]).find(q => q.name === "integration_basis")?.options;
+			assert.match(options?.[componentId] ?? "", /component:4/u);
+			assert.match(options?.[integratedId] ?? "", /batch:4; expected 4/u);
+			reports["independent-integration"] = { resultId: details.resultId, passed: true };
+		}
+	}, async (material, questions) => {
+		const evidence = (material as Frame).submittedEvidence as Frame[] | undefined;
+		const component = evidence?.find(item => item.kind === "execution" && item.quote.endsWith("\ncomponent:4\n"));
+		const integration = planCase === "independent-integration"
+			? evidence?.find(item => item.kind === "execution" && item.quote.endsWith("\nbatch:4; expected 4\n"))
+			: component;
+		return { ok: true, answers: questions.map(q => ({
+			name: q.name, mode: q.mode, probability: 0.99, confidence: 0.99,
+			label: q.name === "detail" ? "ready" : q.name === "task_definition" ? "checkable"
+				: q.name === "task_review" || q.name === "integration" ? "observed"
+				: q.name === "task_basis" ? component?.id : q.name === "integration_basis" ? integration?.id
+				: q.mode === "choice" ? "none" : undefined,
+		})) };
 	});
 
 	const summary = { pass: process.exitCode !== 1, omp, evidence: out, ...reports };

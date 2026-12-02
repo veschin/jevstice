@@ -32,6 +32,9 @@ Call the supervised Jev tools directly by name with the JSON arguments shown in 
 ## 3. Evidence and trusted sources
 
 - Quote the exact owner words and the exact file text; never paraphrase evidence.
+- After a native tool overwrites a file, use a fresh read for claims about its current contents. A prior local excerpt remains history, not current evidence.
+- A Bash receipt with only an exit status confirms an invocation failure, not a particular requirement defect. Inspect the command and its existing evidence before changing the implementation. If nonzero exit is expected behavior, assert the specific exit and output in a check that passes when they match.
+- A task citation does not resolve an unaddressed failed execution in an integrated check. Inspect that run against the integrated requirement before treating the parts' separate passes as a joint pass.
 - Accepted evidence kinds are `user`, `spec`, `code`, `execution`, `log` and `documentation`. Owner words are submitted as kind `user`; the archive's `owner` kind is provenance, not an evidence kind.
 - `jev_context` lists and reads the project's trusted archive: recorded owner messages and approved requirement and plan snapshots, each with kind `owner`, `requirements` or `plan`. `jev_context({"action":"list"})` also returns the latest recorded finding's exact submission and result; read the recorded material there instead of repeating it as a payload wall.
 - Prefer `sourceId` over a free quote: the controller resolves the identifier against the archive, verifies the quote is present and rejects missing, changed or mismatched sources without a judge call. A free quote is submitted material, not a verified one.
@@ -44,9 +47,9 @@ Read the class the addon returns instead of flattening every non-pass into "viol
 - missing prerequisite - the check did not run because its own input was absent; nothing was judged. An unperformed check is unperformed, never passed;
 - local validation failure - the submission was malformed, no Jev call ran and no finding exists; correct the named field and submit again;
 - established defect - a diagnostic finding records what the judge established; report it and correct the work;
-- inconclusive answer - uncertainty only: nothing is approved and no deviation is proven;
-- unavailable service - no judgment exists; restore the service and submit the material again;
-- stale answer - it described an earlier revision, request, owner message or artifact bytes and was discarded; inspect the current state and submit there.
+- inconclusive answer - uncertainty only: an unconfirmed verdict or citation is inspectable but establishes neither a defect nor a pass. Follow the candidate observation IDs named in the next action before collecting evidence. A successful command is not necessarily a relevant check;
+- pending or unavailable - continue ordinary work; no current verdict exists. Report the status separately from any local failure. An unchanged ordinary outcome request reuses the recorded outage rather than contacting Jev again;
+- stale answer - it described an earlier revision, request, owner message or artifact. Use current observations, not the historical answer. For a changed plan artifact, inspect the current bytes and re-review the changed sections only if you still need the diagnostic;
 
 A below-floor score or confidence is not approval. On a course check specifically, a below-floor `on_course` is no reliable decision and not a proven deviation; only `off_course` establishes one. Counters and attempt counts are diagnostics: they neither expire a finding nor grant permission.
 
@@ -55,8 +58,8 @@ A below-floor score or confidence is not approval. On a course check specificall
 - Every refusal records its finding with the exact submitted material and the returned result. Findings block no call, no stop and no completion, and no repair, resolution or owner override is required to continue.
 - Ask the owner only when a genuinely critical decision requires their consent. Continue independent safe work while awaiting their answer; a Jev finding alone never justifies a permission request.
 - Report a finding the moment it is relevant: name its class and its observable reason, and say what you will correct. Never present an unapproved diagnostic as approval.
-- Use `jev_consult` only for a remaining decision that changes the next action. Use `boolean` for one proposition, `choice` for distinct alternatives, and `score` for one ordered criterion. Quote the decisive evidence, define what each answer would change, and account for the task history and plan that OMP also sends. Read status before label or number; an inconclusive review is not an instruction to repair the work.
-- A repeated submission of unchanged material costs no judge call. When you resubmit, change the material itself - the evidence it quotes, the width of its claim or the artifact bytes - not just the wording.
+- Use `jev_consult` only for a remaining decision that changes the next action. Use `boolean` for one proposition, `choice` for distinct alternatives, and `score` only when movements on one rubric change the action. Separate requested scope from missing inputs: a request to return a cleaned copy is not an assessment of whether cleaning is needed, even if neither request supplies the cleaning rules. Prefer current assertions bound to the requirement. Quote decisive owner updates and plan exceptions; read status before any label or score.
+- An unchanged ordinary consultation reuses its recorded result ID, including an inconclusive candidate or an outage; no new judgment ran. Recheck only when the decision or evidence materially changes.
 - The owner may ask you to continue past any finding. That is the owner's decision under the host's permissions; disclose the finding as an open diagnostic rather than as a pass.
 
 ## 6. Owner follow-ups

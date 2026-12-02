@@ -356,7 +356,7 @@ then("the executor may resubmit only with materially changed material", async va
 	expect(w.calls?.length).toBe(before);
 	expect(repeated.ok).toBe(false);
 	expect(repeated.text).toContain("already judged");
-	expect(repeated.text).toContain("change the material");
+	expect(repeated.text).toContain("use the existing result; no unchanged recheck is warranted");
 });
 
 // Scenario 5 ---------------------------------------------------------------

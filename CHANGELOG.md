@@ -4,6 +4,15 @@
 
 ## 2.4.1 - 2026-12-02
 
+### Changed
+
+- Ordinary outcome checks identify the affected requirement, distinguish missing evidence
+  from low verdict or citation confidence, and name the existing receipt to inspect.
+  Evidence choices show compact distinguishing excerpts and retain their full observations.
+- Unchanged ordinary consultations and outcome checks reuse current results, including
+  inconclusive answers and outages, without another judge request. An unconfirmed score
+  remains inspectable without becoming an actionable rubric level.
+
 ### Fixed
 
 - Outcome acceptance ignores verification that spans an observed workspace mutation.
@@ -23,6 +32,11 @@
   no longer count as service outages.
 - Changing diagnostic modes preserves tracking of pending mutations without reusing their
   results. Work and completion do not wait for Jev.
+- Integrated outcome checks no longer confirm a result by citing a failed command or
+  by reusing task evidence while another failed execution remains unaddressed. A Bash
+  receipt containing only an exit status does not establish a requirement defect.
+- Replacing a file through Bash retires its previous code and source receipts. A changed
+  plan artifact produces a specific stale result, even if the judge is unavailable.
 - Workflow comparisons exclude symbolic links and special files before copying deliverables.
   An invalid deliverable no longer interrupts the report for the run.
 - Comparison reports derive delivery and failure notes from the complete native journal

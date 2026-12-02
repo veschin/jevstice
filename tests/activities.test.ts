@@ -562,6 +562,39 @@ test("planned review keeps a proven task, a weak task and a contradiction distin
 	expect(calls).toEqual(["coverage", "polish", "cap"]);
 });
 
+test.each(["before dispatch", "during task review", "during integration", "during an outage"])("a plan edit %s cannot establish an outcome", async timing => {
+	const state = freshState();
+	const requirement = "Report the coverage of the last run.";
+	const task = registerTask(state, requirement);
+	const approved = "## Coverage\nShow the reported percentage.";
+	const replacement = "## Coverage\nShow an unsupported percentage.";
+	let bytes = timing === "before dispatch" ? replacement : approved;
+	state.plan = { taskFingerprint: task.fingerprint, planUrl: "local://plan.md", planDigest: sha256(approved) };
+	state.planTopics = [{ id: "coverage", section: approved, requirement, paths: [] }];
+	const calls: string[] = [];
+	const answers = answeringJudge({
+		task_definition: { label: "checkable" }, task_review: { label: "observed" }, task_basis: { label: "evidence_1" },
+		integration: { label: "observed" }, integration_basis: { label: "evidence_1" },
+	});
+	const result = await observedOutcome({
+		config: boundaryConfig(),
+		readArtifact: async () => bytes,
+		judge: (material, questions) => {
+			const stage = asRecord(material)?.["check"] === "plan_task" ? "task" : "integration";
+			calls.push(stage);
+			if (timing === `during ${stage}${stage === "task" ? " review" : ""}`) bytes = replacement;
+			if (timing === "during an outage") {
+				bytes = replacement;
+				return Promise.resolve({ ok: false, kind: "unavailable", problem: "offline" });
+			}
+			return answers.judge(material, questions);
+		},
+	}, state, [{ kind: "execution", quote: "bun test coverage.test.ts\nPASS: report shows 98%" }]);
+	expect(calls).toEqual(timing === "before dispatch" ? [] : timing === "during integration" ? ["task", "integration"] : ["task"]);
+	expect(result.details).toMatchObject({ kind: "stale", approved: false });
+	expect(result.text).toContain("plan artifact");
+});
+
 test("outcome keeps all literal observations selectable within a shared request budget", async () => {
 	const state = freshState();
 	const task = registerTask(state, "Verify eight synthetic report controls.");
@@ -594,6 +627,37 @@ test("outcome keeps all literal observations selectable within a shared request 
 	})));
 });
 
+test("outcome choices distinguish checks with identical headings but different literal output", async () => {
+	const state = freshState();
+	const requirement = "The joint quota check reports four.";
+	const task = registerTask(state, requirement);
+	state.requirementsApproval = { taskFingerprint: task.fingerprint, items: [requirement] };
+	const heading = `argv: bun test ${"common-".repeat(34)}`;
+	const evidence = [
+		{ kind: "execution" as const, quote: `${heading}\nstdout: component:4\nexit: 0` },
+		{ kind: "execution" as const, quote: `${heading}\nstdout: batch:6\nexit: 1` },
+	];
+	let submitted: unknown;
+	let options: Readonly<Record<string, string>> | undefined;
+	const result = await observedOutcome({
+		config: boundaryConfig(),
+		judge: (material, questions) => {
+			options = questions.find(q => q.name === "requirement_1_execution")?.options;
+			submitted = asRecord(material)?.["submittedEvidence"];
+			return answeringJudge({
+				requirement_1: { label: "deviates" }, requirement_1_execution: { label: "evidence_2" },
+				requirement_1_code: { label: "not_needed" },
+			}).judge(material, questions);
+		},
+	}, state, evidence);
+	expect(options?.["evidence_1"]).toContain("component:4");
+	expect(options?.["evidence_2"]).toContain("batch:6");
+	expect(options?.["evidence_1"]?.length).toBeLessThanOrEqual(180);
+	expect(options?.["evidence_2"]?.length).toBeLessThanOrEqual(180);
+	expect(submitted).toEqual(evidence.map((entry, index) => ({ ...entry, source: null, id: `evidence_${index + 1}` })));
+	expect(result.details).toMatchObject({ defects: [requirement], requirements: [{ execution: { id: "evidence_2", quote: evidence[1]?.quote } }] });
+});
+
 test("code-only ordinary outcome requires an explicit static basis, not an unverified runtime result", async () => {
 	const state = freshState();
 	const task = registerTask(state, "Set page cap to five and verify pagination at runtime.");
@@ -619,6 +683,74 @@ test("code-only ordinary outcome requires an explicit static basis, not an unver
 			{ execution: { status: "none" }, code: { status: "selected", quote } },
 		],
 	});
+});
+
+test("ordinary outcome cannot use a failed command as positive verification", async () => {
+	const state = freshState();
+	const requirement = "The quota check passes for a mixed batch.";
+	const task = registerTask(state, requirement);
+	state.requirementsApproval = { taskFingerprint: task.fingerprint, items: [requirement] };
+	const { deps } = depsFor({
+		requirement_1: { label: "observed" }, requirement_1_execution: { label: "evidence_1" },
+		requirement_1_code: { label: "not_needed" },
+	});
+	const result = await observedOutcome(deps, state, [{
+		kind: "execution", quote: "Failed: bash bun test quota.test.ts\nbun test quota.test.ts\ncommand exited with code 1",
+	}]);
+	expect(result.details).toMatchObject({ approved: false, defects: [], requirements: [{
+		requirement, status: "unresolved", label: "observed", candidateExecution: { id: "evidence_1", status: "unconfirmed" },
+		reason: expect.stringContaining("cited execution failed"),
+		next: expect.stringContaining("Inspect the existing evidence_1"),
+	}] });
+});
+
+test.each(["deviates", "not_observed"])("a low-confidence execution citation leaves %s unresolved even with selected code", async label => {
+	const state = freshState();
+	const requirement = "Pagination returns no more than five results.";
+	const task = registerTask(state, requirement);
+	state.requirementsApproval = { taskFingerprint: task.fingerprint, items: [requirement] };
+	const { deps } = depsFor({
+		requirement_1: { label }, requirement_1_execution: { label: "evidence_1", confidence: 0.56 },
+		requirement_1_code: { label: "evidence_2" },
+	});
+	const result = await observedOutcome(deps, state, [
+		{ kind: "execution", quote: "Failed: bash bun test\nexpected: 5; actual: 6" },
+		{ kind: "code", quote: "const pageCap = readCap();" },
+	]);
+	expect(result.details).toMatchObject({ approved: false, defects: [], missing: [], unresolved: [requirement], requirements: [{
+		requirement, status: "unresolved", label,
+		candidateExecution: { id: "evidence_1", status: "unconfirmed", confidence: 0.56 },
+		reason: expect.stringContaining("citation confidence"),
+		localFailure: { id: "evidence_1" },
+		next: expect.stringContaining("Inspect the existing evidence_1"),
+	}] });
+});
+
+test("a below-floor outcome points to both retained candidates without treating them as proof", async () => {
+	const state = freshState();
+	const requirement = "The exported report excludes invalid rows.";
+	const task = registerTask(state, requirement);
+	state.requirementsApproval = { taskFingerprint: task.fingerprint, items: [requirement] };
+	const { deps } = depsFor({
+		requirement_1: { label: "observed", confidence: 0.55 },
+		requirement_1_execution: { label: "evidence_1", confidence: 0.91 },
+		requirement_1_code: { label: "evidence_2", confidence: 0.89 },
+	});
+	const result = await observedOutcome(deps, state, [
+		{ kind: "execution", quote: "Succeeded: bash bun test\nbun test\nPASS: export returns rows" },
+		{ kind: "code", quote: "return result.rows;" },
+	]);
+	const next = "Inspect the existing evidence_1 and evidence_2 against this requirement";
+	expect(result.details).toMatchObject({ approved: false, defects: [], missing: [], unresolved: [requirement], requirements: [{
+		requirement, status: "unresolved", label: "observed", confidence: 0.55,
+		execution: { status: "unresolved" }, code: { status: "unresolved" },
+		candidateExecution: { status: "unconfirmed", id: "evidence_1", confidence: 0.91 },
+		candidateCode: { status: "unconfirmed", id: "evidence_2", confidence: 0.89 },
+		reason: expect.stringContaining("verdict confidence below 0.60"),
+		next: expect.stringContaining(next),
+	}] });
+	expect(result.text).toContain(next);
+	expect(result.text).not.toContain("Local execution failure");
 });
 
 test("advisory outcome discards a contradiction if the retained observations change during judgment", async () => {
@@ -1673,6 +1805,20 @@ describe("FR-09 - a below-floor answer is uncertainty, not approval", () => {
 		});
 
 		expect(outcome.ok).toBe(false);
+	});
+
+	test("a low-confidence rubric step is a candidate, not an action", async () => {
+		const { deps } = depsFor({ consult: { score: 0.91, confidence: 0.45 } });
+		const question = "Which verification action is supported?";
+		const result = await consult(deps, freshState(), {
+			mode: "score", question, context: "The result is ambiguous.",
+			criteria: ["Fix a defect", "Run a new control", "Proceed"],
+		});
+		expect(result.ok).toBe(false);
+		expect(result.details).toMatchObject({ question, kind: "unclear", nearestLevel: 1, confidence: 0.45 });
+		expect(result.details?.["level"]).toBeUndefined();
+		expect(result.text).toContain("unconfirmed");
+		expect(result.text).toContain("0.60");
 	});
 
 	test("FR-09: a below-floor boolean consult remains non-approving", async () => {

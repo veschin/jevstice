@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createJevController } from "../src/controller.js";
 import { answeringJudge, boundaryConfig, cleanProtocolAnswers, fakeCtx, fakePi, fakeZod, failingJudge, stopEvent, toolDetails, toolResultEvent, toolText } from "./helpers.js";
 import { asRecord } from "../src/types.js";
@@ -56,6 +59,45 @@ test("review independently reports evidence scope, irrelevant material and a goa
 	expect(toolText(result)).toContain(excerpt);
 	expect(toolText(result)).toContain("proxy");
 	expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
+});
+
+test.each(["settled", "late"])("a Bash overwrite retires a %s local read without dropping fresh evidence", async timing => {
+	const dir = mkdtempSync(join(tmpdir(), "jev-local-read-"));
+	try {
+		const path = join(dir, "config.txt");
+		const old = "valve_profile=cedar";
+		const fresh = "valve_profile=enormous-elm";
+		writeFileSync(path, old);
+		const { pi, ctx } = await start(request, answeringJudge({
+			coverage: { label: "complete" }, objective: { label: "answered" },
+			fact_0: { label: "supported" }, relevance_0: { label: "relevant" }, section_0: { label: "relevant" },
+		}).judge);
+		const read = (toolCallId: string, value: string) => ({
+			...asRecord(toolResultEvent("read", { path }, value)), toolCallId,
+		});
+		const verify = (quote: string) => pi.callTool("jev_fact_check", {
+			artifact: quote, claims: [{ quote, statement: quote, evidence: [{ source: path, quote }] }],
+		}, ctx).then(toolDetails);
+		const oldRead = read("old", old);
+		await pi.emit("tool_call", oldRead, ctx);
+		if (timing === "settled") await pi.emit("tool_result", oldRead, ctx);
+		const previous = timing === "settled" ? await verify(old) : undefined;
+		if (previous !== undefined) expect(previous["claims"]).toMatchObject([{ verdict: "supported" }]);
+		writeFileSync(path, fresh);
+		await pi.emit("tool_result", toolResultEvent("bash", { command: `printf %s ${fresh} > '${path}'` }, ""), ctx);
+		if (timing === "late") await pi.emit("tool_result", oldRead, ctx);
+		expect((await verify(old))["claims"]).toMatchObject([{ verdict: "unverified_excerpt" }]);
+		if (previous !== undefined) {
+			const archived = toolDetails(await pi.callTool("jev_context", { action: "result", sourceId: previous["resultId"] }, ctx));
+			expect(archived["result"]).toMatchObject({ applicability: "historical" });
+		}
+		const newRead = read("new", fresh);
+		await pi.emit("tool_call", newRead, ctx);
+		await pi.emit("tool_result", newRead, ctx);
+		expect((await verify(fresh))["claims"]).toMatchObject([{ verdict: "supported" }]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("native follow-up preserves the original question and multiline read evidence", async () => {

@@ -83,6 +83,7 @@ export interface ActivityDeps {
 	observeSource?: (source: string) => FactSource | undefined;
 	verifyObserved?: VerifyObserved;
 	priorFact?: (artifact: string, claim: string) => PriorFact | undefined;
+	reuseConsultation?: (digest: string) => ToolOutcome | Promise<ToolOutcome> | undefined;
 }
 
 const DATA_RULE =
@@ -283,12 +284,12 @@ function prerequisite(problem: string, next: string): ToolOutcome {
 const LOW_SCORE_RECOVERY =
 	" Class: inconclusive - the answer is no reliable decision either way, so no defect is established. Next: add evidence that addresses this decision or change the material; the same material is refused without another judge call.";
 
-function unusable(problem: string, kind: RecoveryKind = "unavailable"): ToolOutcome {
+function unusable(problem: string, kind: RecoveryKind = "unavailable", staleNext = "use current observations; recheck only if the decision is still needed"): ToolOutcome {
 	return {
 		ok: false,
 		text:
 			kind === "stale"
-				? `No answer was kept: ${problem}. ${STALE_FAULT} Next: read the current task and revision, then submit the call again.`
+				? `No answer was kept: ${problem}. ${STALE_FAULT} Next: ${staleNext}.`
 				: `No judge decision exists: ${problem}. ${UNAVAILABLE_FAULT} Continue useful work and report the unavailable check separately. An outage is not a defect and releases nothing.`,
 		details: { kind, approved: false },
 	};
@@ -487,10 +488,40 @@ function numberedEvidence(evidence: readonly Evidence[]): NumberedEvidence[] {
 	}));
 }
 
-/** Choose by ID; the complete literal quotes already appear in submittedEvidence. */
+/** Choose by ID; options are hints, not substitutes for the full literal quotes. */
+function evidenceDescriptions(items: readonly NumberedEvidence[]): Record<string, string> {
+	const options: Record<string, string> = {};
+	const groups = new Map<string, NumberedEvidence | NumberedEvidence[]>();
+	for (const item of items) {
+		const heading = item.quote.split("\n", 1)[0]!.trim();
+		const description = `${item.kind}: ${heading || item.source || item.id}`.slice(0, 180);
+		options[item.id] = description;
+		const group = groups.get(description);
+		if (Array.isArray(group)) group.push(item);
+		else groups.set(description, group === undefined ? item : [group, item]);
+	}
+	for (const [description, group] of groups) {
+		if (!Array.isArray(group)) continue;
+		const first = group[0]!.quote;
+		let shared = first.length;
+		for (let member = 1; member < group.length && shared > 0; member++) {
+			const quote = group[member]!.quote;
+			let index = 0;
+			const limit = Math.min(shared, quote.length);
+			while (index < limit && quote[index] === first[index]) index++;
+			shared = index;
+		}
+		for (const { id, quote } of group) {
+			const hint = quote.slice(Math.max(0, shared - 12), shared + 68).replace(/\s+/gu, " ").trim();
+			options[id] = `${description.slice(0, 80)} — ${hint || "see full observation"} (${id})`;
+		}
+	}
+	return options;
+}
+
 function basisOptions(items: readonly NumberedEvidence[]): Record<string, string> {
 	return {
-		...Object.fromEntries(items.map(item => [item.id, `${item.kind} observation ${item.id} in submittedEvidence`])),
+		...evidenceDescriptions(items),
 		[BASIS_NONE]: "no submitted evidence item of this kind is the basis for this topic",
 	};
 }
@@ -590,7 +621,7 @@ async function askJudge(
 		: undefined;
 	if (artifact !== undefined && !isCurrent()) return STALE_JUDGE_STATE;
 	if (artifact !== undefined && (artifact === null || sha256(artifact) !== plan?.planDigest)) {
-		return { ok: false, kind: "stale", problem: "the approved plan artifact is missing or changed; reapprove its current bytes before judgment" };
+		return { ok: false, kind: "stale", problem: "the approved plan artifact is missing or changed" };
 	}
 	const outcome: JudgeOutcome = await Promise.resolve().then(async () =>
 		deps.judge(artifact === undefined || !includeArtifact ? judged : { ...asRecord(judged), approvedPlanArtifact: artifact }, questions),
@@ -601,14 +632,14 @@ async function askJudge(
 	}));
 	recordJudgeCall(state, outcome.ok ? outcome.usage : undefined);
 	if (!isCurrent()) return STALE_JUDGE_STATE;
-	if (outcome.ok) {
-		if (artifact !== undefined) {
-			const current = await deps.readArtifact!(plan!.planUrl).catch(() => null);
-			if (!isCurrent()) return STALE_JUDGE_STATE;
-			if (current !== artifact) {
-				return { ok: false, kind: "stale", problem: "the approved plan artifact changed during judgment; the answer describes bytes that are no longer current" };
-			}
+	if (artifact !== undefined && (outcome.ok || state.autonomous !== true)) {
+		const current = await deps.readArtifact!(plan!.planUrl).catch(() => null);
+		if (!isCurrent()) return STALE_JUDGE_STATE;
+		if (current !== artifact) {
+			return { ok: false, kind: "stale", problem: "the approved plan artifact changed during judgment" };
 		}
+	}
+	if (outcome.ok) {
 		state.judgeFailures = 0;
 		delete state.judgeUnavailable;
 		delete state.judgeUnavailableNotified;
@@ -644,8 +675,18 @@ async function submitToJudge(
 	judged: unknown,
 	questions: readonly JudgeQuestion[],
 	identity: unknown = { material: { ...asRecord(judged), heldFinding: undefined }, questions },
+): ReturnType<typeof submitByDigest> {
+	return submitByDigest(deps, state, boundary, judged, questions, sha256(JSON.stringify(identity)));
+}
+
+async function submitByDigest(
+	deps: ActivityDeps,
+	state: JevState,
+	boundary: string,
+	judged: unknown,
+	questions: readonly JudgeQuestion[],
+	digest: string,
 ): Promise<{ ok: true; outcome: Judged; digest: string } | { ok: false; text: string; details: Record<string, unknown> }> {
-	const digest = sha256(JSON.stringify(identity));
 	const ledger = submissionLedger(state, boundary, digest);
 	if (ledger.repeat) {
 		// Unchanged replay costs no judge call. No count changes that: the same material is refused
@@ -684,6 +725,12 @@ export async function consult(deps: ActivityDeps, state: JevState, params: unkno
 	if (question === undefined) return refused("a non-empty question is required");
 	if (context === undefined) return refused("a non-empty context is required: the judge decides from it and the registered task (FR-19)");
 	let judgeQuestion: JudgeQuestion;
+	const consultation = (outcome: ToolOutcome): ToolOutcome => ({
+		...outcome, text: `${outcome.text}\nDecision: ${question}`, details: { ...outcome.details, question },
+	});
+	const next = (usable: boolean, meaning: string, threshold: number = POLICY.minConfidenceToApprove): string =>
+		usable ? ` Next: use this answer for the submitted decision only: ${meaning}.`
+			: ` Class: inconclusive - the answer is below the ${percent(threshold)} reliability floor, so no defect is established. Next: leave this decision open; use existing evidence before considering a materially different check.`;
 	let criteria: string[] = [];
 	if (mode === "choice") {
 		const alternatives = readAlternatives(record["alternatives"]);
@@ -715,47 +762,57 @@ export async function consult(deps: ActivityDeps, state: JevState, params: unkno
 			options: Object.fromEntries(Object.keys(options).sort().map(label => [label, options[label]])),
 		}],
 	};
-	const call = await submitToJudge(deps, state, boundary, judged, [judgeQuestion], identity);
-	if (!call.ok) return {
+	const digest = sha256(JSON.stringify(identity));
+	const reused = deps.reuseConsultation?.(digest);
+	if (reused !== undefined) return await reused;
+	const call = await submitByDigest(deps, state, boundary, judged, [judgeQuestion], digest);
+	if (!call.ok) return consultation({
 		ok: false,
-		text: "Consultation not repeated: equivalent material was already judged inconclusive. Recheck only when you change the material evidence or narrow the decision.",
+		text: "Consultation not repeated: equivalent material was already judged inconclusive. Next: use the existing result; no unchanged recheck is warranted.",
 		details: call.details,
-	};
-	if (!call.outcome.ok) return judgeFailure(call.outcome);
+	});
+	if (!call.outcome.ok) {
+		const failure = judgeFailure(call.outcome);
+		return consultation(call.outcome.kind === "unavailable"
+			? { ...failure, details: { ...failure.details, submission: { boundary, digest } } } : failure);
+	}
 	const answer = answerOf(call.outcome, CONSULT_QUESTION);
-	if (answer === undefined) return unusable(`the judge returned no answer for '${CONSULT_QUESTION}'`);
+	if (answer === undefined) return consultation(unusable(`the judge returned no answer for '${CONSULT_QUESTION}'`));
 	const diagnostic = state.hold === undefined ? "" : " A recorded finding stays a diagnostic record; this answer neither clears it nor approves an effect.";
 	if (mode === "choice") {
 		const label = answer.label ?? "";
 		const meaning = judgeQuestion.options?.[label] ?? "";
 		const usable = choseLabel(call.outcome, CONSULT_QUESTION, label);
 		if (!usable) recordRefusal(state, { boundary, digest: call.digest });
-		return {
+		return consultation({
 			ok: usable,
-			text: `Consult (choice): ${label} - ${meaning} (confidence ${percent(answer.confidence)}).${usable ? "" : LOW_SCORE_RECOVERY}${diagnostic}`,
-			details: { mode, label, meaning, confidence: answer.confidence, ...(usable ? {} : { kind: "unclear" }), submission: { boundary, digest: call.digest } },
-		};
+			text: `Consult (choice): ${usable ? "" : "unconfirmed candidate "}${label} - ${meaning} (confidence ${percent(answer.confidence)}).${next(usable, meaning)}${diagnostic}`,
+			details: { mode, confidence: answer.confidence, ...(usable ? { label, meaning } :
+				{ kind: "unclear", candidate: { label, meaning, status: "unconfirmed" } }), submission: { boundary, digest: call.digest } },
+		});
 	}
 	if (mode === "score") {
 		const value = scoreOf(call.outcome, CONSULT_QUESTION) ?? 0;
 		const level = Math.max(0, Math.min(criteria.length - 1, Math.round(value)));
 		const usable = answer.confidence >= POLICY.minConfidenceToApprove;
 		if (!usable) recordRefusal(state, { boundary, digest: call.digest });
-		return {
+		const meaning = criteria[level]!;
+		return consultation({
 			ok: usable,
-			text: `Consult (score): ${value.toFixed(2)} - nearest rubric step ${level}: ${criteria[level] ?? ""} (confidence ${percent(answer.confidence)}).${usable ? "" : LOW_SCORE_RECOVERY}${diagnostic}`,
-			details: { mode, score: value, level, confidence: answer.confidence, ...(usable ? {} : { kind: "unclear" }), submission: { boundary, digest: call.digest } },
-		};
+			text: `Consult (score): ${value.toFixed(2)} - ${usable ? "" : "unconfirmed "}nearest rubric step ${level}: ${meaning} (confidence ${percent(answer.confidence)}).${next(usable, meaning)}${diagnostic}`,
+			details: { mode, score: value, confidence: answer.confidence, ...(usable ? { level } :
+				{ kind: "unclear", nearestLevel: level, candidate: { level, meaning, status: "unconfirmed" } }), submission: { boundary, digest: call.digest } },
+		});
 	}
 	const yes = probabilityOf(call.outcome, CONSULT_QUESTION) ?? 0;
 	const usable = yes >= POLICY.minProbabilityToApprove || 1 - yes >= POLICY.minProbabilityToApprove;
 	if (!usable) recordRefusal(state, { boundary, digest: call.digest });
 	const verdict = !usable ? "unsettled" : yes >= POLICY.minProbabilityToApprove ? "yes" : "no";
-	return {
+	return consultation({
 		ok: usable,
-		text: `Consult (boolean): ${verdict} - probability of yes ${percent(yes)}.${usable ? "" : LOW_SCORE_RECOVERY}${diagnostic}`,
+		text: `Consult (boolean): ${verdict} - probability of yes ${percent(yes)}.${next(usable, (verdict === "yes" ? judgeQuestion.trueMeaning : judgeQuestion.falseMeaning)!, POLICY.minProbabilityToApprove)}${diagnostic}`,
 		details: { mode, probability: yes, verdict, confidence: yes, ...(usable ? {} : { kind: "unclear" }), submission: { boundary, digest: call.digest } },
-	};
+	});
 }
 
 /** An authenticated owner interjection replaces the task; the new course needs its own plan. */
@@ -1665,7 +1722,8 @@ async function reviewPlanDetail(
 	if (!call.ok) return { ok: false, text: call.text, details: call.details };
 	if (!call.outcome.ok) return judgeFailure(call.outcome);
 	if (await deps.readArtifact(plan) !== artifact) {
-		return unusable("the plan artifact changed during detail judgment, so the answer no longer describes the submitted section", "stale");
+		return unusable("the plan artifact changed during detail judgment, so the answer no longer describes the submitted section",
+			"stale", "submit the call again with the current complete section if the review is still needed");
 	}
 	const answer = answerOf(call.outcome, DETAIL_QUESTION);
 	const confidence = answer?.confidence ?? 0;
@@ -2103,6 +2161,47 @@ function observedBasisRecord(
 	return { status: "selected", id: basis.id, index: index < 0 ? 0 : index + 1, quote: basis.quote };
 }
 
+function unconfirmedBasis(outcome: JudgeOutcome, name: string, items: readonly NumberedEvidence[], verdictUsable = true) {
+	const answer = answerOf(outcome, name);
+	if (answer?.label === undefined || verdictUsable && answer.confidence >= POLICY.minConfidenceToApprove) return undefined;
+	const item = items.find(row => row.id === answer.label);
+	return { ...item, id: answer.label, confidence: answer.confidence, status: "unconfirmed" as const };
+}
+
+function describeUncertainty(label: string, confidence: number | undefined, ...citations: ReturnType<typeof unconfirmedBasis>[]): string {
+	const floor = percent(POLICY.minConfidenceToApprove);
+	const verdict = confidence === undefined ? "No verdict answer" : `Verdict ${label} at ${percent(confidence)}`;
+	const lowVerdict = confidence === undefined ? " (missing)" : confidence < POLICY.minConfidenceToApprove ? ` (unconfirmed; verdict confidence below ${floor})` : "";
+	const descriptions = citations.flatMap(candidate => candidate === undefined ? [] :
+		candidate.confidence < POLICY.minConfidenceToApprove
+			? [`unconfirmed citation ${candidate.id}: citation confidence ${percent(candidate.confidence)} below ${floor}`]
+			: candidate.quote === undefined ? [] : [`candidate ${candidate.id} at ${percent(candidate.confidence)} remains unconfirmed`]);
+	return `${[verdict + lowVerdict, ...descriptions].join("; ")}. No applicable verdict was established.`;
+}
+
+const EXIT_STATUS_ONLY = "Failed (exit status only): bash ";
+
+function failedExecution(item: NumberedEvidence | string | null | undefined): item is NumberedEvidence {
+	return typeof item === "object" && item !== null && item.kind === "execution" && (item.quote.startsWith("Failed: ") ||
+		item.quote.startsWith(EXIT_STATUS_ONLY) || (item.quote.startsWith("argv: ") && /\nexit: [1-9]\d*\s*$/u.test(item.quote)));
+}
+
+function executionConflictReason(label: string | undefined, item: NumberedEvidence | string | null | undefined): string | undefined {
+	if (!failedExecution(item)) return;
+	if (label === OUTCOME_OBSERVED) return "The cited execution failed and cannot confirm the result. Its exit status alone does not establish a defect.";
+	if (label === OUTCOME_DEVIATES && item.quote.startsWith(EXIT_STATUS_ONLY)) {
+		return "The cited command yielded only an exit status. That confirms the invocation failed, not which requirement was contradicted.";
+	}
+}
+
+const inspectFailure = (item: NumberedEvidence) =>
+	`Inspect the existing ${item.id} (${item.source ?? "execution"}) command and output against the requirement before changing the implementation.`;
+
+function inspectCandidates(subject: string, ...citations: ReturnType<typeof unconfirmedBasis>[]): string | undefined {
+	const ids = citations.flatMap(candidate => candidate?.quote === undefined ? [] : [candidate.id]);
+	if (ids.length > 0) return `Inspect the existing ${ids.join(" and ")} against ${subject} before collecting new evidence.`;
+}
+
 const REWRITE_TASK = {
 	missing_outcome: "Replace the activity with one observable result for the named requirement. Name the affected operation and what must change for its consumer.",
 	missing_check: "Name one scenario, its input or starting state, and the exact expected result. Replace any check that depends on routine owner approval with an observable result.",
@@ -2131,7 +2230,7 @@ function cleanupQuestions(code: readonly NumberedEvidence[]): JudgeQuestion[] {
 }
 
 function evidenceOptions(items: readonly NumberedEvidence[]): Record<string, string> {
-	return { ...Object.fromEntries(items.map(item => [item.id, item.source ?? `numbered ${item.kind} observation ${item.id}`])), none: "no suitable observed item" };
+	return { ...evidenceDescriptions(items), none: "no suitable observed item" };
 }
 
 function cleanupResult(outcome: JudgeOutcome, code: readonly NumberedEvidence[], preserve: string): CleanupResult {
@@ -2166,6 +2265,7 @@ async function reviewPlannedWork(
 	const task = state.task!;
 	const numbered = numberedEvidence(evidence.filter(item => (item.kind === "code" || item.kind === "execution") && item.quote.trim()));
 	const code = numbered.filter(item => item.kind === "code");
+	const basisChoices = evidenceOptions(numbered);
 	const context = { rule: DATA_RULE, request: task.request, submittedEvidence: numbered };
 	const reviewOptions = {
 		observed: "the observations establish the required result",
@@ -2174,7 +2274,9 @@ async function reviewPlannedWork(
 		unclear: "the observations are ambiguous",
 	};
 	const failureStatus = (answer: Exclude<Judged, { ok: true }>) => answer.kind === "unavailable" ? "unavailable" : "inconclusive";
-	const stale = () => unusable("the plan or work observations changed during review", "stale");
+	const stale = (problem?: string) => problem === undefined
+		? unusable("the plan or work observations changed during review", "stale")
+		: unusable(problem, "stale", "inspect the current plan artifact and re-review changed sections only if the diagnostic is still needed");
 	const tasks = [];
 	const lines: string[] = [];
 	for (const topic of topics) {
@@ -2197,45 +2299,57 @@ async function reviewPlannedWork(
 			...(numbered.length === 0 ? [] : [{
 				name: "task_basis", mode: "choice" as const,
 				instructions: "Choose the strongest numbered observation that anchors this task's result. Prefer the literal command and output for runtime behavior, or the actual changed code for static behavior. Do not penalize a task for having two types of evidence; choose one that supports the conclusion. Select none only when there is no relevant observation.",
-				options: evidenceOptions(numbered),
+				options: basisChoices,
 			}]),
 			...cleanupQuestions(code),
 		], false);
-		if (!isCurrent() || (!answer.ok && answer.kind === "stale")) return stale();
+		if (!isCurrent()) return stale();
+		if (!answer.ok && answer.kind === "stale") return stale(answer.problem);
 		if (!answer.ok) {
 			const status = failureStatus(answer);
-			tasks.push({ id: topic.id, requirement: topic.requirement, status, reason: answer.problem });
-			lines.push(`${topic.id}: ${status.replaceAll("_", " ")}. ${answer.problem}. Work may continue.`);
+			const next = status === "unavailable" ? "Continue work and report this check as unavailable."
+				: "Inspect the existing task observations; no verdict can be inferred from this reply.";
+			tasks.push({ id: topic.id, requirement: topic.requirement, status, reason: answer.problem, next });
+			lines.push(`${topic.id} — ${topic.requirement}: ${status}. ${answer.problem}. Next: ${next}`);
 			continue;
 		}
 		const verdict = answerOf(answer, "task_review");
 		const label = verdict?.label ?? "unclear";
 		const reliable = verdict !== undefined && verdict.confidence >= POLICY.minConfidenceToApprove;
 		const observation = numbered.length === 0 ? null : selectedBasis(answer, "task_basis", numbered);
+		const executionConflict = executionConflictReason(label, observation);
+		const candidateBasis = unconfirmedBasis(answer, "task_basis", numbered, reliable && !executionConflict);
 		const definition = answerOf(answer, "task_definition");
 		const issue = definition?.label ?? "unclear";
 		const rewrite = choseLabel(answer, "task_definition", "uncheckable") ? `${REWRITE_TASK.missing_outcome} ${REWRITE_TASK.missing_check}` : undefined;
 		const cleanup = cleanupResult(answer, code, topic.requirement);
 		const status = rewrite !== undefined ? "bad_task"
-			: !reliable ? "inconclusive"
+			: !reliable || executionConflict || candidateBasis !== undefined ? "inconclusive"
 			: label === "deviates" && observation ? "defect"
 			: label === "not_observed" || label === "observed" && observation === null ? "missing_evidence"
 			: label === "observed" && observation ? "approved"
 			: "inconclusive";
-		const reason = rewrite !== undefined ? `${rewrite}\n  Requirement: ${topic.requirement}\n  Task text:\n${topic.section}`
-			: status === "missing_evidence" ? `Run the task's verification and retain the command with its output, or show the relevant code. Task:\n${topic.section}`
-			: status === "defect" ? "Correct the cited contradiction and rerun the task's verification."
-			: status === "inconclusive"
-				? `${reliable && observation === undefined && (label === "observed" || label === "deviates")
-					? "The verdict named a result but did not reliably identify supporting evidence."
-					: "No reliable decision."} Verify the task against its stated check:\n${topic.section}`
-				: "The cited observation anchors the evidence for the required result.";
-		const basis = observation ? [observation] : [];
-		tasks.push({ id: topic.id, requirement: topic.requirement, status, label, confidence: verdict?.confidence, definition: { label: issue, confidence: definition?.confidence }, reason, basis, cleanup });
-		lines.push(`${topic.id}: ${status.replaceAll("_", " ")}. ${reason}${basis.length === 0 ? "" : `\n  Basis: ${basis.map(item => item.source ?? item.id).join("; ")}.`}${renderCleanup(cleanup)}`);
+		const reason = rewrite !== undefined ? `The task definition lacks a checkable result or verification.\n  Task text:\n${topic.section}`
+			: status === "missing_evidence" ? "The submitted observations do not verify the required result."
+			: status === "defect" ? "The cited observation contradicts the required result."
+			: executionConflict && reliable ? executionConflict
+			: status === "inconclusive" ? describeUncertainty(label, verdict?.confidence, candidateBasis)
+			: "The cited observation anchors the evidence for the required result.";
+		const failed = failedExecution(observation) ? observation : numbered.find(item => item.id === candidateBasis?.id && failedExecution(item));
+		const next = rewrite ?? (status === "missing_evidence" ? `For runtime verification, retain the command with its output; for a static requirement, show the relevant code. Task: ${topic.section}`
+			: status === "defect" ? "Correct the cited contradiction and verify the changed behavior."
+			: status === "inconclusive" ? (failed ? inspectFailure(failed)
+				: inspectCandidates("this task's stated check", candidateBasis) ?? `Inspect the existing observations against the task's stated check: ${topic.section}`)
+			: "No further action for this task.");
+		const basis = observation && (status === "approved" || status === "defect") ? [observation] : [];
+		tasks.push({ id: topic.id, requirement: topic.requirement, status, label, confidence: verdict?.confidence, definition: { label: issue, confidence: definition?.confidence }, reason, next, basis, candidateBasis, localFailure: failed, cleanup });
+		lines.push(`${topic.id}: ${status.replaceAll("_", " ")}. Requirement: ${topic.requirement}. ${reason}${basis.length === 0 ? "" : `\n  Basis: ${basis.map(item => item.source ?? item.id).join("; ")}.`}${failed ? `\n  Local execution failure (not a Jev verdict):\n${failed.quote}` : ""}\n  Next: ${next}${renderCleanup(cleanup)}`);
 	}
 	const accepted = tasks.filter(task => task.status === "approved").length;
-	let overall: Record<string, unknown> = { status: "not_checked", reason: "Integrated review requires acceptance of every plan task on this revision." };
+	let overall: Record<string, unknown> = {
+		status: "not_checked", reason: "Integrated review requires acceptance of every plan task on this revision.",
+		next: "Use the per-task dispositions; no integrated recheck is warranted on unchanged evidence.",
+	};
 	if (accepted > 0 && accepted === tasks.length) {
 		const answer = await askJudge(deps, state, { ...context, check: "integrated_review", tasks: topics }, [
 			{
@@ -2246,27 +2360,49 @@ async function reviewPlannedWork(
 			{
 				name: "integration_basis", mode: "choice",
 				instructions: "Select the observed command and output or actual changed code that establishes or contradicts the integrated result, not evidence unrelated to the interaction being checked.",
-				options: evidenceOptions(numbered),
+				options: basisChoices,
 			},
 			...cleanupQuestions(code),
 		]);
-		if (!isCurrent() || (!answer.ok && answer.kind === "stale")) return stale();
-		if (!answer.ok) overall = { status: failureStatus(answer), reason: answer.problem };
-		else {
+		if (!isCurrent()) return stale();
+		if (!answer.ok && answer.kind === "stale") return stale(answer.problem);
+		if (!answer.ok) {
+			overall = { status: failureStatus(answer), reason: answer.problem, next: "Continue with the local verification and report that no integrated verdict was established." };
+		} else {
+			const verdict = answerOf(answer, "integration");
+			const label = verdict?.label;
+			const confidence = verdict?.confidence;
 			const basis = selectedBasis(answer, "integration_basis", numbered);
+			const observed = choseLabel(answer, "integration", "observed");
+			const unaddressedFailure = observed && basis && tasks.some(task => task.basis?.includes(basis))
+				? numbered.findLast(item => item !== basis && failedExecution(item))
+				: undefined;
+			const executionConflict = executionConflictReason(label, basis) ?? (unaddressedFailure && basis
+				? `Jev reused task evidence ${basis.id} without resolving failed execution ${unaddressedFailure.id}. The failure does not by itself establish an integration defect.`
+				: undefined);
+			const candidateBasis = unconfirmedBasis(answer, "integration_basis", numbered,
+				!executionConflict && confidence !== undefined && confidence >= POLICY.minConfidenceToApprove);
 			const cleanup = cleanupResult(answer, code, task.request);
-			const status = basis && choseLabel(answer, "integration", "observed") ? "approved"
-				: basis && choseLabel(answer, "integration", "deviates") ? "defect"
-				: choseLabel(answer, "integration", "not_observed") ? "missing_evidence" : "inconclusive";
+			const status = basis && !executionConflict && observed ? "approved"
+				: basis && !executionConflict && choseLabel(answer, "integration", "deviates") ? "defect"
+				: candidateBasis === undefined && choseLabel(answer, "integration", "not_observed") ? "missing_evidence" : "inconclusive";
 			const reason = status === "approved" ? "The cited observation establishes the integrated result."
+				: status === "defect" ? "The cited observation establishes an integration defect."
+				: status === "missing_evidence" ? "The submitted observations do not establish the integrated result."
+				: executionConflict && confidence !== undefined && confidence >= POLICY.minConfidenceToApprove ? executionConflict
+				: describeUncertainty(label ?? "unclear", confidence, candidateBasis);
+			const failed = numbered.find(item => item.id === (basis?.id ?? candidateBasis?.id) && failedExecution(item)) ?? unaddressedFailure;
+			const next = status === "approved" ? "No further action for integrated verification."
 				: status === "defect" ? "Correct the cited integration defect and verify the changed behavior."
-				: status === "missing_evidence" ? "Run an integrated verification that covers how the accepted tasks work together."
-				: "The judge did not establish an integrated verdict with a sufficiently supported citation. Review the existing evidence before deciding whether another verification is needed.";
-			overall = { status, reason, basis, cleanup };
-			lines.push(`Integrated review: ${status.replaceAll("_", " ")}. ${reason}${basis ? `\n  Basis: ${basis.source ?? basis.id}.` : ""}${renderCleanup(cleanup)}`);
+				: failed ? inspectFailure(failed)
+				: status === "missing_evidence" ? "Run a focused check of how the accepted tasks work together."
+				: inspectCandidates("the integrated result", candidateBasis) ?? "Review the existing integration observations before deciding whether any new verification is needed.";
+			const confirmedBasis = status === "approved" || status === "defect" ? basis : undefined;
+			overall = { status, label, confidence, reason, next, basis: confirmedBasis, candidateBasis, localFailure: failed, cleanup };
+			lines.push(`Integrated review: ${status.replaceAll("_", " ")}. ${reason}${confirmedBasis ? `\n  Basis: ${confirmedBasis.source ?? confirmedBasis.id}.` : ""}${failed ? `\n  Local execution failure (not a Jev verdict):\n${failed.quote}` : ""}\n  Next: ${next}${renderCleanup(cleanup)}`);
 		}
 	}
-	if (overall["cleanup"] === undefined) lines.push(`Integrated review: ${String(overall["status"]).replaceAll("_", " ")}. ${overall["reason"]}`);
+	if (overall["cleanup"] === undefined) lines.push(`Integrated review: ${String(overall["status"]).replaceAll("_", " ")}. ${overall["reason"]} Next: ${overall["next"]}`);
 	const approved = overall["status"] === "approved";
 	const statuses = [...tasks.map(task => task.status), overall["status"]];
 	const kind = statuses.includes("defect") ? "defect" : statuses.includes("unavailable") ? "unavailable" : "unclear";
@@ -2345,6 +2481,8 @@ export async function observedOutcome(
 			`the result check needs ${requirements.length * 3} questions and a batch carries at most ${MAX_QUESTIONS}; nothing was judged. Split the approved requirements into a smaller set and observe them separately.`,
 		);
 	}
+	const executionOptions = { ...basisOptions(executionItems), [OUTCOME_NOT_NEEDED]: "this requirement can be established from code evidence alone" };
+	const codeOptions = { ...basisOptions(codeItems), [OUTCOME_NOT_NEEDED]: "this requirement can be established from observed execution alone" };
 	const questions = requirements.flatMap((requirement, index): JudgeQuestion[] => {
 		const name = outcomeQuestionName(index);
 		return [
@@ -2364,13 +2502,13 @@ export async function observedOutcome(
 				name: `${name}_execution`,
 				mode: "choice" as const,
 				instructions: `Which submitted execution item is evidence for "${requirement}"? Select ${OUTCOME_NOT_NEEDED} only if code evidence alone can establish this requirement. Select ${BASIS_NONE} when execution evidence is needed but absent; do not choose a generic successful run that does not exercise the requirement.`,
-				options: { ...basisOptions(executionItems), [OUTCOME_NOT_NEEDED]: "this requirement can be established from code evidence alone" },
+				options: executionOptions,
 			},
 			{
 				name: `${name}_code`,
 				mode: "choice" as const,
 				instructions: `Which submitted code item is evidence for "${requirement}"? Select ${OUTCOME_NOT_NEEDED} only if execution evidence alone can establish the requirement, such as a test command and its observed result. Select ${BASIS_NONE} when code evidence is needed but absent.`,
-				options: { ...basisOptions(codeItems), [OUTCOME_NOT_NEEDED]: "this requirement can be established from observed execution alone" },
+				options: codeOptions,
 			},
 		];
 	});
@@ -2413,9 +2551,13 @@ export async function observedOutcome(
 			? OUTCOME_NOT_NEEDED : selectedBasis(outcome, executionName, executionItems);
 		const code = choseLabel(outcome, codeName, OUTCOME_NOT_NEEDED)
 			? OUTCOME_NOT_NEEDED : selectedBasis(outcome, codeName, codeItems);
+		const reliable = answer !== undefined && confidence >= POLICY.minConfidenceToApprove;
+		const executionConflict = executionConflictReason(label, execution);
+		const candidateExecution = unconfirmedBasis(outcome, executionName, executionItems, reliable && !executionConflict);
+		const candidateCode = unconfirmedBasis(outcome, codeName, codeItems, reliable);
 		const grounded = typeof execution === "object" && execution !== null || typeof code === "object" && code !== null;
 		let status: ObservedRequirementStatus;
-		if (answer === undefined || confidence < POLICY.minConfidenceToApprove) {
+		if (!reliable || executionConflict || candidateExecution !== undefined || candidateCode !== undefined) {
 			status = "unresolved";
 		} else if (label === OUTCOME_OBSERVED) {
 			status =
@@ -2431,14 +2573,28 @@ export async function observedOutcome(
 		} else {
 			status = "unresolved";
 		}
+		const failed = failedExecution(execution) ? execution
+			: executionItems.find(item => item.id === candidateExecution?.id && failedExecution(item));
+		const reason = status === "met" ? "The cited observations establish the requirement."
+			: status === "defect" ? "The cited observations contradict the requirement."
+			: status === "missing" ? "The submitted observations lack the required evidence."
+			: executionConflict && reliable ? executionConflict
+			: describeUncertainty(label, answer?.confidence, candidateExecution, candidateCode);
+		const next = status === "met" ? "No further action for this requirement."
+			: status === "defect" ? "Correct the cited contradiction and verify the changed behavior."
+			: failed ? inspectFailure(failed)
+			: status === "missing" ? "Retain the missing observation for this requirement."
+			: inspectCandidates("this requirement", candidateExecution, candidateCode)
+				?? "Inspect the existing observations for this requirement; do not repeat an unchanged check.";
 		return {
 			name,
 			requirement,
 			status,
 			label,
 			confidence,
-			execution: observedBasisRecord(execution, numbered),
-			code: observedBasisRecord(code, numbered),
+			execution: observedBasisRecord(reliable && !executionConflict ? execution : undefined, numbered),
+			code: observedBasisRecord(reliable ? code : undefined, numbered),
+			candidateExecution, candidateCode, reason, next, localFailure: failed,
 		};
 	});
 	const met = entries.filter(entry => entry.status === "met").map(entry => entry.requirement);
@@ -2471,7 +2627,7 @@ export async function observedOutcome(
 			ok: true,
 			text:
 				`observed outcome at revision ${state.revision}: all ${entries.length} approved requirement(s) are established by the retained observations. ` +
-				`This is one ordinary observation; it records no business or architecture acceptance, grants no permission and does not replace a developer review.`,
+				`Next: no further outcome check is warranted on the same observations. This grants no permission or business or architecture acceptance.`,
 			details,
 		};
 	}
@@ -2480,18 +2636,15 @@ export async function observedOutcome(
 			const kind = index === 0 ? "execution" : "code";
 			return basis.status === "selected" ? `${kind} ${basis.id}` : `${kind}: ${basis.status.replace("_", " ")}`;
 		}).join(", ");
-		return `  - ${entry.status}: ${entry.requirement} (${basis}; answer ${entry.label}${entry.confidence === 0 ? "" : ` at ${percent(entry.confidence)}`})`;
+		return `  - ${entry.status}: ${entry.requirement} (${basis}; answer ${entry.label}${entry.confidence === 0 ? "" : ` at ${percent(entry.confidence)}`}). ${entry.reason}` +
+			`${entry.localFailure ? `\n    Local execution failure (not a Jev verdict):\n${entry.localFailure.quote}` : ""}\n    Next: ${entry.next}`;
 	});
-	const next =
-		defects.length > 0
-			? "Next: correct the behavior the evidence shows contradicting the named requirement, then observe the corrected command output and code again."
-			: "Next: report the remaining uncertainty. Recheck only if a specific new observation could resolve a named gap; do not substitute another Jev check for missing evidence.";
 	return {
 		ok: true,
 		text:
 			`observed outcome at revision ${state.revision}: not all approved requirements are established (${met.length} met, ${missing.length} missing, ${unresolved.length} unresolved, ${defects.length} defect).\n` +
 			`${lines.join("\n")}\n` +
-			`Class: ${defects.length > 0 ? "defect - the observations establish behavior that contradicts a named requirement" : "inconclusive - the observations do not establish the named requirements, so no defect is proven"}. ${next} ` +
+			`Class: ${defects.length > 0 ? "defect - the observations establish behavior that contradicts a named requirement" : "inconclusive - the observations do not establish the named requirements, so no defect is proven"}. ` +
 			`This is a diagnostic observation, not an acceptance record and not execution permission.`,
 		details,
 	};

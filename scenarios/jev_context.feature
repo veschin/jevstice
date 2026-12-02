@@ -128,7 +128,9 @@ Feature: Retrieve the original material behind a Jev diagnostic
   @jev_context_12
   Scenario: A newer outcome leaves the previous diagnostic available by ID
     Given an outcome check could not reach the judge and returned a result ID
-    When the judge recovers and the same work passes outcome acceptance
+    When the judge recovers
+    Then requesting outcome again on unchanged evidence returns the same unavailable result
+    When fresh verification is observed and outcome acceptance passes
     Then the latest result ID is listed as current
     When the executor requests jev_context with action result and the previous ID as sourceId
     Then the previous diagnostic is marked historical and linked to its requirement result

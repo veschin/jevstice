@@ -480,6 +480,10 @@ describe("lean ordinary workflow", () => {
 			await pi.emit("input", { source: "rpc", text: "/jev-status" }, ctx);
 			pi.callCommand("jev-status", "", ctx);
 			expect(pi.messages.at(-1)?.content).toContain("Outcome: Pending.");
+			const provider = await pi.emit("context", { messages: [] }, ctx);
+			expect(provider).toEqual([{ messages: [
+				expect.objectContaining({ customType: "jev.feedback", display: false, content: expect.stringContaining("Outcome: Pending.") }),
+			] }]);
 			await pi.emit("tool_result", toolResultEvent("write", { path: "report.ts", content: "export const count = 2;" }, "Changed report.ts"), ctx);
 			expect((await inspect(pi, ctx))["outcome"]).toBeUndefined();
 			pi.callCommand("jev-status", "", ctx);
@@ -557,7 +561,7 @@ describe("lean ordinary workflow", () => {
 		expect(await acceptance()).toMatchObject({ approved: true });
 	});
 
-	test("outcome retries an outage but retains its original diagnostic history", async () => {
+	test("unchanged outcome reuses an outage; new verification can supersede it", async () => {
 		const pi = fakePi();
 		const ctx = fakeCtx();
 		const request = "Implement and verify the report count.";
@@ -567,8 +571,16 @@ describe("lean ordinary workflow", () => {
 			requirement_1_execution: { label: "evidence_2" }, requirement_1_code: { label: "evidence_1" },
 		});
 		let offline = true;
-		const judge: Judge = (state, questions) => offline && questions.some(question => question.name === "requirement_1")
-			? Promise.resolve({ ok: false, kind: "unavailable", problem: "offline" }) : answers.judge(state, questions);
+		const retryEntered = Promise.withResolvers<void>();
+		const releaseRetry = Promise.withResolvers<void>();
+		const judge: Judge = async (state, questions) => {
+			if (questions.some(question => question.name === "requirement_1")) {
+				if (offline) return { ok: false, kind: "unavailable", problem: "offline" };
+				retryEntered.resolve();
+				await releaseRetry.promise;
+			}
+			return answers.judge(state, questions);
+		};
 		createJevController({ judge, config: boundaryConfig(), zod: fakeZod() }).register(pi.api);
 		await pi.emit("before_agent_start", { reason: "prompt", prompt: request }, ctx);
 		const requirement = toolDetails(await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx));
@@ -580,7 +592,23 @@ describe("lean ordinary workflow", () => {
 		expect(unavailable["kind"]).toBe("unavailable");
 		expect(typeof firstId).toBe("string");
 		offline = false;
-		const passed = await outcome();
+		expect(await outcome()).toMatchObject({ kind: "unavailable", resultId: firstId, replayed: true });
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "bun test report.test.ts" }, "2 pass, 0 fail"), ctx);
+		const retry = outcome();
+		await retryEntered.promise;
+		try {
+			expect(await inspect(pi, ctx)).toMatchObject({
+				outcome: { status: "pending" },
+				results: expect.arrayContaining([expect.objectContaining({ id: firstId, applicability: "historical" })]),
+			});
+			pi.callCommand("jev-status", "", ctx);
+			expect(pi.messages.at(-1)?.content).toContain("Outcome: Pending.");
+			const [provider] = await pi.emit("context", { messages: [] }, ctx);
+			expect(provider).toMatchObject({ messages: [expect.objectContaining({ content: expect.stringContaining("Outcome: Pending.") })] });
+		} finally {
+			releaseRetry.resolve();
+		}
+		const passed = await retry;
 		expect(passed).toMatchObject({ approved: true });
 		expect((await outcome())["resultId"]).toBe(passed["resultId"]);
 		const history = toolDetails(await pi.callTool("jev_context", { action: "result", sourceId: firstId }, ctx));
@@ -591,7 +619,7 @@ describe("lean ordinary workflow", () => {
 		});
 	});
 
-	test("automatic outcome can recover from an outage without changing the observation", async () => {
+	test("automatic outcome does not repeat an outage on unchanged evidence", async () => {
 		const pi = fakePi();
 		const ctx = fakeCtx();
 		const replies: string[] = [];
@@ -614,6 +642,10 @@ describe("lean ordinary workflow", () => {
 		expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
 		expect(await until(() => replies.length === 1, 200)).toBe(true);
 		offline = false;
+		expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
+		expect((await inspect(pi, ctx))["outcome"]).toMatchObject({ kind: "unavailable" });
+		expect(replies).toEqual(["unavailable"]);
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "cat ./report.txt" }, "1"), ctx);
 		expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
 		expect(await until(() => replies.length === 2, 200)).toBe(true);
 		expect(replies).toEqual(["unavailable", "passed"]);

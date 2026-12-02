@@ -28,6 +28,18 @@ test("offline receipts exercise real interpretation without an available transpo
 	const consultation = (id: string) => report.consultations.find((row: { id: string }) => row.id === id);
 	expect(consultation("return-copy").result).toMatchObject({ status: "passed", decision: "yes" });
 	expect(consultation("assess-cleaning").result).toMatchObject({ status: "passed", decision: "no" });
+	const scopeCases = report.receipts.filter((row: { id: string; arm: string }) =>
+		row.arm === "wrapper" && ["return-copy", "assess-cleaning"].includes(row.id));
+	expect(scopeCases.map((row: { consultInput: { request: string } }) => row.consultInput.request)).toEqual([
+		"Return a cleaned copy. Cleaning rules are not provided.",
+		"Assess whether the file needs cleaning. Cleaning rules are not provided.",
+	]);
+	expect(scopeCases[0].request.questions.consult).toEqual(scopeCases[1].request.questions.consult);
+	const { mode, instructions, trueMeaning, falseMeaning } = scopeCases[0].judgeQuestions[0];
+	expect(mode).toBe("noul");
+	expect(instructions).toContain("Does the request ask for a cleaned copy to be returned?");
+	expect(trueMeaning).toBe("Return a cleaned copy.");
+	expect(falseMeaning).toBe("Assess cleaning without returning a cleaned copy.");
 	expect(consultation("per-output-forward").result.decision).toBe("hold_B_only");
 	expect(consultation("per-output-reversed").result.decision).toBe("hold_B_only");
 	expect(consultation("score-below-floor").result).toMatchObject({ status: "inconclusive", nearestLevel: 1 });
@@ -72,8 +84,41 @@ test("offline receipts exercise real interpretation without an available transpo
 		await Bun.write(path, JSON.stringify(report));
 		const replay = await runBaseline(["--replay", path], {});
 		expect(replay.replayedOutcomes.find((row: { id: string }) => row.id === "quota-defect"))
-			.toMatchObject({ matches: false, outcome: { details: { overall: { status: "approved" } } } });
+			.toMatchObject({ matches: false, outcome: { details: { approved: false, overall: {
+				status: "inconclusive", label: "observed", confidence: 1,
+				reason: expect.stringContaining("cited execution failed"),
+				localFailure: { id: "evidence_3", quote: expect.stringContaining("batch:6") },
+				candidateBasis: { id: "evidence_3", status: "unconfirmed" },
+				next: expect.stringContaining("Inspect the existing evidence_3"),
+			} } } });
+		expect(replay.replayedOutcomes.find((row: { id: string }) => row.id === "quota-complete"))
+			.toMatchObject({ matches: true, outcome: { details: { overall: { status: "approved" } } } });
 		expect(replay.normalization.activityReplayDisagreements).toEqual(["quota-defect"]);
+		receipt.response.answers.integration_basis = { type: "choice", choice: "evidence_2", confidence: 1, probabilities: { evidence_2: 1 } };
+		await Bun.write(path, JSON.stringify(report));
+		const reused = await runBaseline(["--replay", path], {});
+		expect(reused.replayedOutcomes.find((row: { id: string }) => row.id === "quota-defect"))
+			.toMatchObject({ missingStages: [], remainingStages: [], outcome: { details: { approved: false, overall: {
+				status: "inconclusive", label: "observed", confidence: 1,
+				reason: expect.stringContaining("task evidence"),
+				localFailure: { id: "evidence_3", quote: expect.stringContaining("batch:6") },
+				candidateBasis: { id: "evidence_2", status: "unconfirmed" },
+				next: expect.stringContaining("Inspect the existing evidence_3"),
+			} } } });
+		receipt.response.answers.integration = { type: "choice", choice: "deviates", confidence: 0.99, probabilities: { deviates: 1 } };
+		receipt.response.answers.integration_basis = { type: "choice", choice: "evidence_3", confidence: 0.56,
+			probabilities: { evidence_3: 0.67, evidence_2: 0.33 } };
+		await Bun.write(path, JSON.stringify(report));
+		const uncertain = await runBaseline(["--replay", path], {});
+		const quota = uncertain.replayedOutcomes.find((row: { id: string }) => row.id === "quota-defect");
+		expect(quota.outcome.details.overall).toMatchObject({
+			status: "inconclusive", label: "deviates", confidence: 0.99, reason: expect.stringContaining("citation confidence"),
+			candidateBasis: { status: "unconfirmed", id: "evidence_3", confidence: 0.56, quote: expect.stringContaining("batch:6") },
+			next: expect.stringContaining("Inspect"),
+		});
+		expect(quota.outcome.details.overall.basis).toBeUndefined();
+		expect(quota.outcome.text).toContain("Local execution failure (not a Jev verdict)");
+		expect(quota.outcome.text).not.toContain("Run an integrated verification");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

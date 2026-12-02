@@ -866,6 +866,42 @@ describe("session switch carries no execution authority", () => {
 	});
 });
 
+test("repeating an inconclusive score preserves its candidate and never creates an actionable level", async () => {
+	const { pi, calls } = controllerFor({ consult: { score: 0.8, confidence: 0.51 } });
+	const ctx = fakeCtx();
+	const params = {
+		mode: "score", question: "Can the report be released based on its assertions?", context: "The test run lacks coverage evidence.",
+		criteria: ["Keep the decision open", "Use the report with a caveat"],
+	};
+	const first = toolDetails(await pi.callTool("jev_consult", params, ctx));
+	const repeated = toolDetails(await pi.callTool("jev_consult", params, ctx));
+	expect(repeated).toMatchObject({
+		resultId: first["resultId"], replayed: true, kind: "unclear", nearestLevel: 1,
+		candidate: { level: 1, status: "unconfirmed" },
+	});
+	expect(repeated["level"]).toBeUndefined();
+	expect(calls).toHaveLength(1);
+});
+
+test("a consultation cannot replay after the bound plan artifact is overwritten", async () => {
+	const { pi, calls } = controllerFor({ needs_development: NEEDS_DEVELOPMENT, ...PLAN_APPROVED, consult: { probability: 0.94 } });
+	const cwd = await fakeArtifacts({ "x-plan.md": PLAN_BODY });
+	const ctx = fakeCtx({ artifactsDir: cwd });
+	try {
+		await planned(pi, ctx);
+		const params = consultParams();
+		const first = toolDetails(await pi.callTool("jev_consult", params, ctx));
+		expect(first["verdict"]).toBe("yes");
+		await writeFile(join(cwd, "local", "x-plan.md"), `${PLAN_BODY}\nChanged plan.`);
+		const stale = toolDetails(await pi.callTool("jev_consult", params, ctx));
+		expect(stale["kind"]).toBe("stale");
+		expect(stale["verdict"]).toBeUndefined();
+		expect(calls.filter(call => call.questions.some(q => q.name === "consult"))).toHaveLength(1);
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 describe("session accounting", () => {
 	test("status shows per-tool outcomes, judge calls and spend", async () => {
 		const { pi } = controllerFor({ consult: { probability: 0.9 } });
@@ -967,23 +1003,83 @@ describe("automatic evidence-based acceptance", () => {
 		}
 	});
 
-	test("an integrated defect label below the citation floor does not instruct a redundant verification", async () => {
+	test.each([true, false])("a planned task with an unconfirmed citation directs inspection of the existing run (failed: %s)", async failed => {
 		const { pi } = controllerFor({
 			needs_development: NEEDS_DEVELOPMENT, ...PLAN_APPROVED,
-			task_definition: { label: "checkable" }, task_review: { label: "observed" }, task_basis: { label: "evidence_1" },
-			integration: { label: "deviates", confidence: 0.99 },
-			integration_basis: { label: "evidence_1", confidence: 0.56 },
+			task_definition: { label: "checkable" }, task_review: { label: "not_observed" },
+			task_basis: { label: "evidence_1", confidence: 0.56 },
 		});
 		const cwd = await fakeArtifacts({ "x-plan.md": PLAN_BODY });
 		const ctx = fakeCtx({ artifactsDir: cwd });
 		try {
 			await planned(pi, ctx);
-			await pi.emit("tool_result", toolResultEvent("bash", { command: "bun test integration.test.ts" },
-				"FAIL: combined result exceeded its limit"), ctx);
+			await pi.emit("tool_result", toolResultEvent("bash", { command: "cat coverage.log" }, "Coverage report: 95%", failed), ctx);
+			const result = await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx);
+			expect(toolDetails(result)).toMatchObject({
+				approved: false, tasks: [{ status: "inconclusive", label: "not_observed", basis: [],
+					reason: expect.stringContaining("citation confidence"),
+					candidateBasis: { status: "unconfirmed", id: "evidence_1", confidence: 0.56 },
+					...(failed ? { localFailure: { id: "evidence_1" } } : {}),
+					next: expect.stringContaining("Inspect the existing evidence_1") }],
+				overall: { status: "not_checked" },
+			});
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test.each([
+		{ stage: "task", output: "(no output)\n\n[exit code 1]", expected: "inconclusive" },
+		{ stage: "integration", output: "(no output)\n\n[exit code 1]", expected: "inconclusive" },
+		{ stage: "integration", output: "FAIL: expected 4, got 6\n\n[exit code 1]", expected: "defect" },
+	])("a $stage negative verdict distinguishes a silent failure from a recorded mismatch ($expected)", async ({ stage, output, expected }) => {
+		const { pi } = controllerFor({
+			needs_development: NEEDS_DEVELOPMENT, ...PLAN_APPROVED,
+			task_definition: { label: "checkable" }, task_review: { label: stage === "task" ? "deviates" : "observed" },
+			task_basis: { label: stage === "task" ? "evidence_2" : "evidence_1" },
+			integration: { label: "deviates" }, integration_basis: { label: "evidence_2" },
+		});
+		const cwd = await fakeArtifacts({ "x-plan.md": PLAN_BODY });
+		const ctx = fakeCtx({ artifactsDir: cwd });
+		try {
+			await planned(pi, ctx);
+			await pi.emit("tool_result", toolResultEvent("bash", { command: "cat component.log" }, "PASS: component result is 4"), ctx);
+			await pi.emit("tool_result", toolResultEvent("bash", { command: "cat joint.log" }, output, true), ctx);
+			const details = toolDetails(await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx));
+			const item = stage === "task" ? (details["tasks"] as unknown[])[0] : details["overall"];
+			expect(item).toMatchObject({ status: expected, label: "deviates", localFailure: { id: "evidence_2" } });
+			if (expected === "inconclusive") expect(item).toMatchObject({
+				candidateBasis: { status: "unconfirmed", id: "evidence_2" },
+				reason: expect.stringContaining("only an exit status"), next: expect.stringContaining("Inspect the existing evidence_2"),
+			});
+			else expect(item).toMatchObject({ basis: { id: "evidence_2", quote: expect.stringContaining("expected 4, got 6") } });
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test.each([true, false])("an integrated defect label below the citation floor directs inspection (failed run: %s)", async failed => {
+		const { pi } = controllerFor({
+			needs_development: NEEDS_DEVELOPMENT, ...PLAN_APPROVED,
+			task_definition: { label: "checkable" }, task_review: { label: "observed" }, task_basis: { label: "evidence_1" },
+			integration: { label: "deviates", confidence: 0.99 },
+			integration_basis: { label: "evidence_2", confidence: 0.56 },
+		});
+		const cwd = await fakeArtifacts({ "x-plan.md": PLAN_BODY });
+		const ctx = fakeCtx({ artifactsDir: cwd });
+		try {
+			await planned(pi, ctx);
+			await pi.emit("tool_result", toolResultEvent("bash", { command: "cat component.log" },
+				"PASS: component result is 4"), ctx);
+			const receipt = failed ? "FAIL: combined result exceeded its limit" : "PASS: combined process ran";
+			await pi.emit("tool_result", toolResultEvent("bash", { command: "cat integration.log" }, receipt, failed), ctx);
 			const result = await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx);
 			expect(toolDetails(result)).toMatchObject({
 				approved: false, tasks: [{ status: "approved" }],
-				overall: { status: "inconclusive", reason: expect.stringContaining("Review the existing evidence") },
+				overall: { status: "inconclusive", reason: expect.stringContaining("citation confidence"),
+					next: expect.stringContaining("Inspect the existing evidence_2"),
+					candidateBasis: { status: "unconfirmed", id: "evidence_2", confidence: 0.56 },
+					...(failed ? { localFailure: { quote: expect.stringContaining(receipt) } } : {}) },
 			});
 			expect(toolText(result)).not.toContain("Run an integrated verification");
 		} finally {

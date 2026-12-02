@@ -2,9 +2,16 @@ import type { FactSource } from "./factCheck.js";
 import { diagnosticKind, sha256, type DiagnosticKind } from "./state.js";
 import { asRecord, type ToolOutcome } from "./types.js";
 
+export interface LocalEvidenceFile {
+	path: string;
+	identity: string | null | undefined;
+}
+
+export type ObservedFactSource = FactSource & { localFile?: LocalEvidenceFile };
+
 export interface EvidenceScope {
 	objective: string;
-	sources: Map<string, FactSource>;
+	sources: Map<string, ObservedFactSource>;
 }
 
 export type VerifyObserved = (source: string, quote: string, whole?: boolean) => boolean;
@@ -14,6 +21,7 @@ export interface DiagnosticBinding {
 	objective: string | undefined;
 	revision: number;
 	work?: string;
+	currentOutcomeId?: string | null;
 	observations?: number;
 	requirements?: string;
 	plan?: string;
@@ -41,6 +49,7 @@ export interface DiagnosticResults {
 		observe(source: string): FactSource | undefined;
 		verify: VerifyObserved;
 		priorFact(artifact: string, claim: string): PriorFact | undefined;
+		priorConsultation(digest: string): { id: string; result: ToolOutcome } | undefined;
 		issueBaseline(id: string, phase: "understand" | "develop", subject: string): { details: Record<string, unknown>; observations: number } | undefined;
 		link(tool: "jev_requirements" | "jev_plan_review"): void;
 		stillCurrent(active: DiagnosticBinding): boolean;
@@ -96,16 +105,11 @@ export function createDiagnosticResults(): DiagnosticResults {
 		if (row.tool === "jev_consult") return JSON.stringify([row.tool, row.subject, input]);
 		return JSON.stringify([row.tool, row.subject, input?.["phase"] ?? input?.["action"] ?? input?.["aspect"], asRecord(input?.["part"])?.["index"]]);
 	};
-	const replacedBy = (result: ToolOutcome): boolean => {
-		const status = diagnosticKind(result);
-		return status === "passed" || status === "failed" || status === "inconclusive";
-	};
 	const summary = (row: DiagnosticResult, binding: DiagnosticBinding): DiagnosticResultSummary => {
 		const status = diagnosticKind(row.result);
-		const replaced = row.tool === "jev_acceptance/outcome" && status === "unavailable" && rows.some(candidate => candidate.tool === row.tool &&
-			candidate.subject === row.subject && candidate.binding.work === row.binding.work &&
-			replacedBy(candidate.result) && current(candidate, binding));
-		const reason = replaced ? "A settled outcome supersedes this unavailable attempt."
+		const superseded = row.tool === "jev_acceptance/outcome" && row.binding.work === binding.work &&
+			binding.currentOutcomeId !== undefined && binding.currentOutcomeId !== row.id;
+		const reason = superseded ? "A newer or pending outcome supersedes this attempt."
 			: repeatedConsult(row) ? "No new consultation judgment was made."
 			: !current(row, binding) ? "The objective, work revision, or a bound input is no longer current." : undefined;
 		return { id: row.id, tool: row.tool, subject: row.subject, revision: row.binding.revision,
@@ -144,6 +148,11 @@ export function createDiagnosticResults(): DiagnosticResults {
 			};
 			return {
 				observe, verify, priorFact,
+				priorConsultation(digest) {
+					const row = rows.findLast(entry => entry.tool === "jev_consult" &&
+						asRecord(entry.result.details?.["submission"])?.["digest"] === digest && current(entry, binding));
+					return row === undefined ? undefined : { id: row.id, result: row.result };
+				},
 				issueBaseline(id, phase, subject) {
 					const row = rows.find(candidate => candidate.id === id);
 					if (!row || row.tool !== "jev_issue" || row.subject !== subject || asRecord(row.input)?.["phase"] !== phase ||
