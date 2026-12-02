@@ -579,11 +579,10 @@ function observedModels(events: Record<string, unknown>[]): string[] {
 	return [...models];
 }
 
-function detectDelivery(events: Record<string, unknown>[]): { delivered: boolean; detail: Record<string, unknown> } {
-	const ends = events.filter(event => event["type"] === "agent_end");
-	const agentEnd = ends.at(-1);
-	const messages = Array.isArray(agentEnd?.["messages"]) ? agentEnd!["messages"] as unknown[] : [];
-	const final = [...messages].reverse().map(asRecord).find(message => message?.["role"] === "assistant");
+function detectDelivery(events: Record<string, unknown>[]) {
+	const agentEnd = events.findLast(event => event["type"] === "agent_end");
+	const messages = Array.isArray(agentEnd?.["messages"]) ? agentEnd["messages"] as unknown[] : [];
+	const final = asRecord(messages.findLast(message => asRecord(message)?.["role"] === "assistant"));
 	const finalText = textOfMessage(final);
 	const finalStop = typeof final?.["stopReason"] === "string" ? final["stopReason"] : undefined;
 	const providerErrors: string[] = [];
@@ -597,7 +596,7 @@ function detectDelivery(events: Record<string, unknown>[]): { delivered: boolean
 		}
 	}
 	return {
-		delivered: agentEnd !== undefined && finalStop === "stop" && finalText.length > 0,
+		delivered: agentEnd !== undefined && agentEnd["isTerminal"] !== false && finalStop === "stop" && finalText.length > 0,
 		detail: {
 			agentEnd: agentEnd !== undefined,
 			yielded: agentEnd?.["yielded"] === true,
@@ -712,8 +711,10 @@ export function summarizeToolCalls(events: Record<string, unknown>[]): Record<st
 	};
 }
 
-function writeJson(path: string, value: unknown): void {
-	writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+function writeJson(path: string, value: unknown, secret?: string): void {
+	const replacer = secret === undefined ? undefined : (_key: string, item: unknown) =>
+		typeof item === "string" ? redacted(item, secret) : item;
+	writeFileSync(path, `${JSON.stringify(value, replacer, 2)}\n`, "utf8");
 }
 
 async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { path: string; digest: string }, options: Options, token: string | undefined, outRoot: string): Promise<RunResult> {
@@ -778,9 +779,9 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		clearTimeout(timer);
 	}
 	const elapsedMs = Date.now() - started;
-	const parsed = parseEvents(stdout);
-	const { events } = parsed;
 	const journal = redacted(stdout, token);
+	const parsed = parseEvents(journal);
+	const { events } = parsed;
 	const delivery = detectDelivery(events);
 	const toolCalls = summarizeToolCalls(events);
 	const artifacts = join(runDir, "artifacts");
@@ -797,7 +798,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 	if (exitCode !== 0) failureNotes.push(`omp exited with code ${exitCode}`);
 	if (!delivery.delivered) failureNotes.push("no agent_end with a non-empty final assistant stop");
 	if (archivedDigest === undefined) failureNotes.push("archived deliverables are missing or contain non-regular entries");
-	const providerErrors = Array.isArray(delivery.detail["providerErrors"]) ? delivery.detail["providerErrors"] as string[] : [];
+	const providerErrors = delivery.detail.providerErrors;
 	if (providerErrors.length > 0) failureNotes.push(`${providerErrors.length} provider error event(s)`);
 
 	writeFileSync(join(runDir, "events.ndjson"), journal, "utf8");
@@ -839,7 +840,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		stderrExcerpt: redacted(stderr, token).slice(-2_000),
 		evidenceDir: runDir,
 	};
-	writeJson(join(runDir, "result.json"), result);
+	writeJson(join(runDir, "result.json"), result, token);
 	return result;
 }
 
@@ -993,6 +994,10 @@ async function loadResults(root: string, verifyArtifacts = false): Promise<RunRe
 			if (complete) {
 				result.toolCalls = summarizeToolCalls(parsed.events);
 				result.observedModels = observedModels(parsed.events);
+				const delivery = detectDelivery(parsed.events);
+				result.delivered = delivery.delivered;
+				result.delivery = delivery.detail;
+				result.providerErrors = delivery.detail.providerErrors;
 			}
 		}
 		const task = TASKS.find(spec => spec.id === result.task);

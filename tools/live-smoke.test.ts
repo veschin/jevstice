@@ -144,6 +144,27 @@ test("offline replay does not replace saved telemetry with a nonterminal journal
 	expect(replay(root).runs[0]).toMatchObject({ toolReplay: "partial", toolCalls: { diagnosticCalls: 17 } });
 }));
 
+test("replay derives delivery from a complete journal instead of cached run flags", () => replayFixture(root => {
+	const baseline = saveRun(root, "baseline", 1, { delivered: false });
+	const candidate = saveRun(root, "candidate", 1, { delivered: true });
+	for (const dir of [baseline, candidate]) {
+		mkdirSync(join(dir, "artifacts"));
+		writeFileSync(join(dir, "events.ndjson"), [
+			JSON.stringify({ type: "session" }),
+			JSON.stringify({ type: "agent_end", isTerminal: true, messages: [{
+				role: "assistant", provider: "test", model: "model", stopReason: "stop",
+				content: [{ type: "text", text: dir === baseline ? "Final response." : "   " }],
+			}] }),
+		].join("\n"));
+	}
+	const summary = replay(root, "--verify-artifacts");
+	expect(summary.runs).toMatchObject([
+		{ arm: "baseline", toolReplay: "verified", delivered: true },
+		{ arm: "candidate", toolReplay: "verified", delivered: false },
+	]);
+	expect(summary.comparison).toMatchObject({ pairs: 1, deliveredDelta: -1 });
+}));
+
 test("cached deliverable verdicts are excluded when archived artifacts change", () => replayFixture(root => {
 	const paths = [saveRun(root, "baseline", 1), saveRun(root, "candidate", 1)];
 	for (const dir of paths) {
@@ -198,6 +219,28 @@ printf '%s\\n' '{"type":"session"}' '{"type":"agent_end","messages":[{"role":"as
 		workspaceFiles: ["src/not-a-deliverable"],
 	});
 	expect(replay(out, "--verify-artifacts").runs[0]).toMatchObject({ deliverableEvidence: "missing-artifacts" });
+}));
+
+test.each([true, false])("comparison receipts redact provider output with terminal=%s", terminal => replayFixture(root => {
+	const token = "sk-fixture-secret";
+	writeFileSync(join(root, "omp"), `#!/bin/sh
+set -eu
+if [ "$1" = token ]; then printf '%s\\n' '${token}'; exit 0; fi
+printf '%s\\n' '{"type":"session"}' '{"type":"turn_end","message":{"stopReason":"error","errorMessage":"Provider echoed ${token}"}}' '{"type":"agent_end","isTerminal":${terminal},"messages":[{"role":"assistant","provider":"test","model":"test/model","stopReason":"stop","content":[{"type":"text","text":"Host echoed ${token}"}]}]}'
+`, { mode: 0o755 });
+	const out = join(root, "output");
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "candidate", "--repeats", "1", "--tasks", "slug", "--out", out], {
+		env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root },
+	});
+	expect(run.stderr.toString()).toBe("");
+	expect(run.exitCode).toBe(0);
+	const receipt = readFileSync(join(out, "runs", "candidate-slug-r1", "result.json"), "utf8");
+	expect(receipt).not.toContain(token);
+	expect(JSON.parse(receipt)).toMatchObject({
+		delivered: terminal, toolReplay: terminal ? "verified" : "partial", delivery: { finalText: "Host echoed <redacted>" },
+		providerErrors: ["Provider echoed <redacted>"],
+	});
 }));
 
 test("only matched independently checked artifacts contribute to comparison, and green placeholder tests fail verification", () => replayFixture(root => {

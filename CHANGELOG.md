@@ -25,6 +25,8 @@
   results. Work and completion do not wait for Jev.
 - Workflow comparisons exclude symbolic links and special files before copying deliverables.
   An invalid deliverable no longer interrupts the report for the run.
+- Comparison reports derive delivery from the complete native journal. New receipts redact
+  provider keys echoed in host replies or command output.
 
 ## 2.4.0 - 2026-11-22
 

@@ -51,6 +51,12 @@ launch receipts across owner requests, with a matching-scope control. Code Guard
 typecheck, 124 focused tests, and the OMP 19.4.1 native probe passed. The isolated suite
 passed 1,043 tests with 0 failures and 2 pending scenarios (`/tmp/jevstice-2.4.1-scope-whwiBQ`).
 
+The comparison review verified that replay derives delivery from a complete journal and
+that new receipts redact a synthetic credential echoed in a model reply or provider error.
+Code Guard, typecheck, 25 tool tests, and the OMP 19.4.1 native probe passed. The isolated
+suite passed 1,046 tests with 0 failures and 2 pending scenarios
+(`/tmp/jevstice-2.4.1-delivery-1Etyqq`).
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending

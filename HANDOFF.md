@@ -124,6 +124,8 @@ without losing the run journal. Release checks passed on the isolated candidate.
 The continuation review also verified citation invalidation and the source limit
 across registered owner follow-ups.
 Late Bash receipts no longer provide fact-check citations for a different request.
+Comparison replay now derives delivery from complete journals. New run receipts redact
+echoed provider credentials; the regression uses a synthetic credential.
 
 ## 2.4.0 release
 
