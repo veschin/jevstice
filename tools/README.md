@@ -35,6 +35,12 @@ A fixture exercised a fresh comparison without traversing a cyclic link; replay 
 unchanged reference archive retained one matched pair and 5/5 requirements in each arm.
 Logs: `/tmp/jevstice-2.4.1-review-nsq4sa`.
 
+The FIFO regression checks that a fresh comparison retains the native journal when a
+deliverable cannot be archived, and that replay cannot mark that run verified.
+Typecheck, Code Guard, 22 tool tests, and the OMP 19.4.1 native probe passed.
+`JEV_TEST_NATIVE_BASELINE=1 bun test`: 1,035 passed, 0 failed, and 2 remain pending.
+Logs: `/tmp/jevstice-2.4.1-archive-yqAN0T`.
+
 ## 2.4.0 verification
 
 - `bun test`: 1,044 passed, none failed, and two remain pending

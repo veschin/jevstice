@@ -177,6 +177,29 @@ test.each(["root", "nested", "cyclic"])("artifact replay excludes archives with 
 	expect(replay(root).runs.find(run => run.arm === "candidate")).toMatchObject({ deliverableEvidence: "missing-artifacts" });
 }));
 
+test.skipIf(!Bun.which("mkfifo"))("a fresh comparison preserves observations when a deliverable is a FIFO", () => replayFixture(root => {
+	writeFileSync(join(root, "omp"), `#!/bin/sh
+set -eu
+if [ "$1" = token ]; then printf '%s\\n' fixture-token; exit 0; fi
+mkdir src
+mkfifo src/not-a-deliverable
+printf '%s\\n' '{"type":"session"}' '{"type":"agent_end","messages":[{"role":"assistant","provider":"test","model":"test/model","stopReason":"stop"}]}'
+`, { mode: 0o755 });
+	const out = join(root, "output");
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "candidate", "--repeats", "1", "--tasks", "slug", "--out", out], {
+		env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root },
+	});
+	expect(run.stderr.toString()).toBe("");
+	expect(run.exitCode).toBe(0);
+	const receipt = JSON.parse(readFileSync(join(out, "runs", "candidate-slug-r1", "result.json"), "utf8"));
+	expect(receipt).toMatchObject({
+		deliverableEvidence: "missing-artifacts", requirements: [], toolReplay: "verified",
+		workspaceFiles: ["src/not-a-deliverable"],
+	});
+	expect(replay(out, "--verify-artifacts").runs[0]).toMatchObject({ deliverableEvidence: "missing-artifacts" });
+}));
+
 test("only matched independently checked artifacts contribute to comparison, and green placeholder tests fail verification", () => replayFixture(root => {
 	const generate = (dir: string, meaningful: boolean) => {
 		mkdirSync(join(dir, "artifacts", "src"), { recursive: true });

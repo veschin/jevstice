@@ -246,31 +246,32 @@ function workspacesFiles(workspace: string): string[] {
 	return files;
 }
 
-function copyArtifacts(workspace: string, runDir: string): void {
+function collectRegularFiles(dir: string, files?: string[]): boolean {
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const path = join(dir, entry.name);
+		if (entry.isFile()) files?.push(path);
+		else if (!entry.isDirectory() || !collectRegularFiles(path, files)) return false;
+	}
+	return true;
+}
+
+function copyArtifacts(workspace: string, runDir: string): boolean {
+	const selected = readdirSync(workspace, { withFileTypes: true }).filter(entry =>
+		entry.name === "src" || entry.name === "tests" ||
+		(!entry.isDirectory() && ["package.json", "bun.lock", "README.md"].includes(entry.name)));
+	for (const entry of selected) {
+		if (!entry.isFile() && (!entry.isDirectory() || !collectRegularFiles(join(workspace, entry.name)))) return false;
+	}
 	const target = join(runDir, "artifacts");
 	mkdirSync(target, { recursive: true });
-	for (const name of ["src", "tests"]) {
-		const path = join(workspace, name);
-		if (existsSync(path)) cpSync(path, join(target, name), { recursive: true });
-	}
-	for (const name of ["package.json", "bun.lock", "README.md"]) {
-		const path = join(workspace, name);
-		if (existsSync(path) && statSync(path).isFile()) cpSync(path, join(target, name));
-	}
+	for (const { name } of selected) cpSync(join(workspace, name), join(target, name), { recursive: true });
+	return true;
 }
 
 function artifactDigest(dir: string): string | undefined {
 	if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return undefined;
 	const files: string[] = [];
-	const collectFiles = (path: string): boolean => {
-		for (const entry of readdirSync(path, { withFileTypes: true })) {
-			const child = join(path, entry.name);
-			if (entry.isFile()) files.push(child);
-			else if (!entry.isDirectory() || !collectFiles(child)) return false;
-		}
-		return true;
-	};
-	if (!collectFiles(dir)) return undefined;
+	if (!collectRegularFiles(dir, files)) return undefined;
 	const digest = createHash("sha256");
 	for (const file of files.sort()) digest.update(JSON.stringify([relative(dir, file), sha256(readFileSync(file))]));
 	return digest.digest("hex");
@@ -290,7 +291,7 @@ async function verifyArchivedArtifacts(task: TaskSpec, dir: string): Promise<Req
 function verifyGeneratedTests(workspace: string, moduleFile: string, testFile: string, exportName: string, mutants: Record<string, string>): { pass: boolean; observed: string } {
 	const root = mkdtempSync(join(tmpdir(), "jev-comparison-mutants-"));
 	try {
-		copyArtifacts(workspace, root);
+		if (!copyArtifacts(workspace, root)) return { pass: false, observed: "generated artifacts contain non-regular entries" };
 		const target = join(root, "artifacts");
 		const report = join(root, "junit.xml");
 		const run = () => {
@@ -784,8 +785,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 	const toolCalls = summarizeToolCalls(events);
 	const artifacts = join(runDir, "artifacts");
 	rmSync(artifacts, { recursive: true, force: true });
-	copyArtifacts(workspace, runDir);
-	const archivedDigest = artifactDigest(artifacts);
+	const archivedDigest = copyArtifacts(workspace, runDir) ? artifactDigest(artifacts) : undefined;
 	const requirements = archivedDigest === undefined ? [] : await verifyArchivedArtifacts(task, artifacts);
 	const testFile = task.id === "slug" || task.id === "ranges" ? `tests/${task.id}.test.ts` : undefined;
 	const testRun = archivedDigest !== undefined && testFile !== undefined && existsSync(join(workspace, testFile))
