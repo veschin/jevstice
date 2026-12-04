@@ -27,7 +27,7 @@ function localArtifactPath(host: ArtifactHost, name: string): string | null {
 	return join(tmpdir(), "omp-local", safe, name);
 }
 
-/** Read exact UTF-8 bytes as text; reject invalid encoding instead of normalizing the plan. */
+/** Read the named local artifact from `host`, optionally limiting bytes with `maxBytes`; return UTF-8 text or null on invalid input, read, size, or decoding. */
 export async function readLocalArtifact(host: ArtifactHost, name: string, maxBytes?: number): Promise<string | null> {
 	const path = localArtifactPath(host, name);
 	if (path === null) return null;
@@ -41,7 +41,7 @@ export async function readLocalArtifact(host: ArtifactHost, name: string, maxByt
 	}
 }
 
-/** A complete ATX-heading section, including nested headings but excluding its next peer. */
+/** A non-empty ATX section: `title` and `heading` text, trimmed section content, and start/end offsets in the source artifact. */
 export interface PlanSection {
 	title: string;
 	heading: string;
@@ -50,7 +50,7 @@ export interface PlanSection {
 	end: number;
 }
 
-/** Read section boundaries from the artifact, never from the caller's quote. Fenced examples are data. */
+/** Find non-empty ATX sections in `artifact`, ignoring fenced code; return section details with source offsets. */
 export function planSections(artifact: string): PlanSection[] {
 	const headings: { title: string; heading: string; start: number; body: number; level: number }[] = [];
 	const fence = { marker: "", size: 0 };
