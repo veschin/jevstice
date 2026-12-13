@@ -562,6 +562,34 @@ test("planned review keeps a proven task, a weak task and a contradiction distin
 	expect(calls).toEqual(["coverage", "polish", "cap"]);
 });
 
+test.each([
+	["relevant", 0.99, "inconclusive"],
+	["unclear", 0.99, "inconclusive"],
+	["unrelated", 0.51, "inconclusive"],
+	["unrelated", 0.99, "approved"],
+] as const)("independent integration evidence with a %s failure at %s", async (label, confidence, status) => {
+	const state = freshState();
+	const requirement = "Report the coverage of the last run.";
+	const task = registerTask(state, requirement);
+	const plan = "## Coverage\nShow the reported percentage.";
+	state.plan = { taskFingerprint: task.fingerprint, planUrl: "local://plan.md", planDigest: sha256(plan) };
+	state.planTopics = [{ id: "coverage", section: plan, requirement, paths: [] }];
+	const { judge } = answeringJudge({
+		task_definition: { label: "checkable" }, task_review: { label: "observed" }, task_basis: { label: "evidence_1" },
+		integration: { label: "observed" }, integration_basis: { label: "evidence_2" },
+		failure_evidence_3: { label, confidence }, failure_evidence_4: { label: "unrelated" },
+	});
+	const result = await observedOutcome({ config: boundaryConfig(), readArtifact: async () => plan, judge }, state, [
+		{ kind: "execution", quote: "Component: 98%" },
+		{ kind: "execution", quote: "Run report: shows 98%" },
+		{ kind: "execution", quote: "Failed: bash check last run\nexpected 98%" },
+		{ kind: "execution", quote: "Failed: bash check spelling\nunknown dictionary" },
+	]);
+	expect(result.details).toMatchObject({ overall: { status,
+		...(status === "approved" ? { basis: { id: "evidence_2" } } : { localFailure: { id: "evidence_3" } }),
+	} });
+});
+
 test.each(["before dispatch", "during task review", "during integration", "during an outage"])("a plan edit %s cannot establish an outcome", async timing => {
 	const state = freshState();
 	const requirement = "Report the coverage of the last run.";
@@ -2706,5 +2734,37 @@ describe("stale answers, uncertain triage and exact submitted content", () => {
 		expect(outcome.details?.["kind"]).toBe("stale");
 		expect(acceptanceAt(state, "business")).toBeUndefined();
 		expect(state.judgeFailures).toBe(1);
+	});
+});
+
+describe("requirements without a captured objective", () => {
+	test("names the missing input instead of calling the submission malformed", async () => {
+		const { deps, calls } = depsFor({});
+		const outcome = await requirements(deps, freshState(), {
+			items: [{ text: "The report lists every requirement.", source: "list every requirement" }],
+		});
+		expect(outcome.ok).toBe(false);
+		expect(calls).toHaveLength(0);
+		expect(outcome.text).toContain("no owner objective is captured");
+		expect(outcome.text).not.toContain("malformed");
+		expect(asRecord(outcome.details)?.["prerequisite"]).toBe(true);
+	});
+});
+
+describe("requirements request binding", () => {
+	test("a paraphrased request is replaced by the captured objective instead of refused", async () => {
+		const state = freshState();
+		const objective = "Add a --dry-run flag to the export command";
+		state.request = { text: objective, weight: "judged" };
+		const { deps, calls } = depsFor({ coverage: { probability: 0.93 }, item_1: { probability: 0.93 } });
+		const outcome = await requirements(deps, state, {
+			request: "please add a dry run flag to export",
+			items: [{ text: objective, source: objective }],
+		});
+		expect(outcome.ok).toBe(true);
+		expect(calls.length).toBeGreaterThan(0);
+		expect(asRecord(outcome.details)?.["submittedRequestReplaced"]).toBe(true);
+		expect(outcome.text).toContain("authentic objective");
+		expect(state.task?.request).toBe(objective);
 	});
 });

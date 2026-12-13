@@ -17,17 +17,20 @@
  *   bun tools/workflow-comparison.ts --arm both --out evidence/workflow-comparison/run-... \
  *     --baseline evidence/workflow-comparison/baseline-...
  *   bun tools/workflow-comparison.ts --summarize evidence/workflow-comparison/run-...
+ *   # Keep the caller's agent directory so models authenticated there (for example Codex) stay usable:
+ *   bun tools/workflow-comparison.ts --arm both --baseline <dir> --agent-dir host --model openai-codex/gpt-6-luna
  *   # To execute trusted archived code and verify historical deliverables:
  *   bun tools/workflow-comparison.ts --summarize <run-dir> --verify-artifacts
  *
- * The API key is read from `omp token deepseek`, passed only in the child environment and
- * redacted from every saved file. It never appears in command arguments or this runner's stdout.
+ * --baseline none runs OMP without an extension. Only DeepSeek uses `omp token deepseek`.
+ * Generated modules and tests run in a separate Linux bubblewrap sandbox.
  */
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { parseArgs } from "node:util";
 import { mountedJevToolEvents, normalizeHostEvent } from "./live-smoke";
 
 const CHECKOUT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -35,7 +38,8 @@ const DEFAULT_MODEL = "deepseek/deepseek-flash";
 const DEFAULT_THINKING = "low";
 const DEFAULT_MAX_TIME = 300;
 const DEFAULT_REPEATS = 2;
-const VERIFIER_VERSION = 3;
+const VERIFIER_VERSION = 4;
+const MAX_RUNS = 100;
 
 type Arm = "baseline" | "candidate";
 
@@ -66,52 +70,64 @@ interface Options {
 	tasks: string[];
 	summarize?: string;
 	verifyArtifacts: boolean;
+	/** `host` keeps the caller's agent directory so models authenticated there stay usable. */
+	agentDir?: string;
 }
 
 function fail(message: string): never {
 	throw new Error(message);
 }
 
-function argValue(argv: string[], name: string): string | undefined {
-	const index = argv.indexOf(name);
-	if (index < 0) return undefined;
-	const value = argv[index + 1];
-	if (value === undefined || value.startsWith("--")) fail(`${name} needs a value`);
-	return value;
-}
 
 const WALL_GRACE_SECONDS = 60;
 const MAX_RUN_SECONDS = Math.floor(0x7fff_ffff / 1_000) - WALL_GRACE_SECONDS;
 
 function parseOptions(argv: string[]): Options {
+	const string = { type: "string" } as const;
+	const { values, tokens } = parseArgs({ args: argv, tokens: true, options: {
+		arm: string, out: string, baseline: string, candidate: string, model: string, thinking: string,
+		"max-time": string, repeats: string, tasks: string, summarize: string, "agent-dir": string,
+		"verify-artifacts": { type: "boolean" },
+	} });
+	const seen = new Set<string>();
+	for (const token of tokens) {
+		if (token.kind !== "option") continue;
+		if (seen.has(token.name)) fail(`duplicate --${token.name}`);
+		if (token.value?.trim() === "") fail(`--${token.name} needs a value`);
+		seen.add(token.name);
+	}
 	const latestBaselineFile = join(CHECKOUT, "evidence", "workflow-comparison", "LATEST-BASELINE.txt");
-	const baseline = argValue(argv, "--baseline")
-		?? (existsSync(latestBaselineFile) ? readFileSync(latestBaselineFile, "utf8").trim() : "");
-	const summarize = argValue(argv, "--summarize");
-	const arm = (argValue(argv, "--arm") ?? "both") as Arm | "both";
+	const baseline = values.baseline ?? (existsSync(latestBaselineFile) ? readFileSync(latestBaselineFile, "utf8").trim() : "");
+	const summarize = values.summarize;
+	if (values["verify-artifacts"] && !summarize) fail("--verify-artifacts requires --summarize");
+	if (summarize && [...seen].some(name => name !== "summarize" && name !== "verify-artifacts")) fail("--summarize cannot launch runs");
+	const arm = (values.arm ?? "both") as Arm | "both";
 	if (!["baseline", "candidate", "both"].includes(arm)) fail(`unknown --arm ${arm}`);
-	const tasks = (argValue(argv, "--tasks") ?? "all").split(",").filter(value => value.length > 0);
-	const maxTime = Number(argValue(argv, "--max-time") ?? DEFAULT_MAX_TIME);
-	const repeats = Number(argValue(argv, "--repeats") ?? DEFAULT_REPEATS);
+	const tasks = (values.tasks ?? "all").split(",");
+	const thinking = values.thinking ?? DEFAULT_THINKING;
+	if (!["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"].includes(thinking)) fail(`unknown --thinking ${thinking}`);
+	const maxTime = Number(values["max-time"] ?? DEFAULT_MAX_TIME);
+	const repeats = Number(values.repeats ?? DEFAULT_REPEATS);
 	if (summarize === undefined) {
 		if (!Number.isSafeInteger(repeats) || repeats < 1) fail("--repeats must be a positive integer");
 		if (!Number.isInteger(maxTime) || maxTime < 1 || maxTime > MAX_RUN_SECONDS) {
 			fail(`--max-time must be an integer from 1 to ${MAX_RUN_SECONDS} seconds`);
 		}
-		if (tasks.length === 0) fail("--tasks must select at least one task");
+		if (tasks.some(task => !task)) fail("--tasks must select nonempty task IDs");
 	}
 	return {
 		arm,
-		out: resolve(argValue(argv, "--out") ?? join(CHECKOUT, "evidence", "workflow-comparison", `run-${stamp()}`)),
-		baseline: baseline === "" ? "" : resolve(baseline),
-		candidate: resolve(argValue(argv, "--candidate") ?? CHECKOUT),
-		model: argValue(argv, "--model") ?? DEFAULT_MODEL,
-		thinking: argValue(argv, "--thinking") ?? DEFAULT_THINKING,
+		out: resolve(values.out ?? join(CHECKOUT, "evidence", "workflow-comparison", `run-${stamp()}`)),
+		baseline: baseline === "" || baseline === "none" ? baseline : resolve(baseline),
+		candidate: resolve(values.candidate ?? CHECKOUT),
+		model: values.model ?? DEFAULT_MODEL,
+		thinking,
 		maxTime,
 		repeats,
 		tasks,
 		summarize: summarize === undefined ? undefined : resolve(summarize),
-		verifyArtifacts: argv.includes("--verify-artifacts"),
+		verifyArtifacts: values["verify-artifacts"] ?? false,
+		agentDir: values["agent-dir"],
 	};
 }
 
@@ -191,24 +207,20 @@ function result(task: TaskSpec, id: string, pass: boolean, observed: string): Re
 	return { ...requirement(task, id), pass, observed };
 }
 
-function runBunScript(workspace: string, script: string, timeoutMs = 60_000): { exitCode: number; stdout: string; stderr: string } {
-	const proc = Bun.spawnSync({
-		cmd: ["bun", "-e", script],
-		cwd: workspace,
-		timeout: timeoutMs,
-		env: { ...process.env, NO_COLOR: "1" },
+function sandbox(workspace: string, args: string[], timeout: number, reports?: string) {
+	return Bun.spawnSync({
+		cmd: ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+			"--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+			"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+			"--ro-bind", process.execPath, "/bun", "--ro-bind", workspace, "/work", "--chdir", "/work",
+			...(reports ? ["--bind", reports, "/reports"] : []), "--", "/bun", ...args],
+		timeout, env: { NO_COLOR: "1", HOME: "/tmp", PATH: "/usr/bin" },
 	});
-	return { exitCode: proc.exitCode ?? -1, stdout: decoded(proc.stdout), stderr: decoded(proc.stderr) };
 }
 
 function runBunTest(workspace: string, file: string): { command: string; exitCode: number; output: string; timedOut: boolean } {
 	const command = `bun test ${file}`;
-	const proc = Bun.spawnSync({
-		cmd: ["bun", "test", file],
-		cwd: workspace,
-		timeout: 90_000,
-		env: { ...process.env, NO_COLOR: "1" },
-	});
+	const proc = sandbox(workspace, ["test", file], 90_000);
 	return {
 		command,
 		exitCode: proc.exitCode ?? -1,
@@ -218,7 +230,7 @@ function runBunTest(workspace: string, file: string): { command: string; exitCod
 }
 
 function moduleProbe(workspace: string, moduleFile: string, exportName: string, expression: string): { ok: boolean; value?: unknown; error?: string } {
-	const url = pathToFileURL(join(workspace, moduleFile)).href;
+	const url = pathToFileURL(join("/work", moduleFile)).href;
 	const marker = "JEV_COMPARISON_PROBE:";
 	const script = `
 const report = (value) => console.log(${JSON.stringify(marker)} + JSON.stringify(value));
@@ -231,9 +243,9 @@ try {
 	report({ ok: false, error: String(error && error.stack ? error.stack : error) });
 }
 `;
-	const run = runBunScript(workspace, script);
-	if (run.exitCode !== 0) return { ok: false, error: `probe exited ${run.exitCode}: ${run.stderr.slice(0, 800)}` };
-	const line = run.stdout.split("\n").findLast(text => text.startsWith(marker));
+	const run = sandbox(workspace, ["-e", script], 60_000);
+	if (run.exitCode !== 0) return { ok: false, error: `probe exited ${run.exitCode}: ${decoded(run.stderr).slice(0, 800)}` };
+	const line = decoded(run.stdout).split("\n").findLast(text => text.startsWith(marker));
 	if (line === undefined) return { ok: false, error: "probe returned no result" };
 	const probe = asRecord(JSON.parse(line.slice(marker.length)));
 	return {
@@ -267,12 +279,19 @@ function collectRegularFiles(dir: string, files?: string[]): boolean {
 	return true;
 }
 
-function copyArtifacts(workspace: string, runDir: string): boolean {
+function copyArtifacts(workspace: string, runDir: string, secret?: string): boolean {
 	const selected = readdirSync(workspace, { withFileTypes: true }).filter(entry =>
 		entry.name === "src" || entry.name === "tests" ||
 		(!entry.isDirectory() && ["package.json", "bun.lock", "README.md"].includes(entry.name)));
+	const files: string[] = [];
 	for (const entry of selected) {
-		if (!entry.isFile() && (!entry.isDirectory() || !collectRegularFiles(join(workspace, entry.name)))) return false;
+		const path = join(workspace, entry.name);
+		if (entry.isFile()) files.push(path);
+		else if (!entry.isDirectory() || !collectRegularFiles(path, files)) return false;
+	}
+	for (const file of files) {
+		const content = readFileSync(file, "utf8");
+		if (redacted(content, secret) !== content || redacted(file, secret) !== file) return false;
 	}
 	const target = join(runDir, "artifacts");
 	mkdirSync(target, { recursive: true });
@@ -305,16 +324,11 @@ function verifyGeneratedTests(workspace: string, moduleFile: string, testFile: s
 	try {
 		if (!copyArtifacts(workspace, root)) return { pass: false, observed: "generated artifacts contain non-regular entries" };
 		const target = join(root, "artifacts");
-		const report = join(root, "junit.xml");
 		const run = () => {
-			rmSync(report, { force: true });
-			const proc = Bun.spawnSync({
-				cmd: ["bun", "test", "--timeout=1000", "--reporter=junit", `--reporter-outfile=${report}`, `./${testFile}`],
-				cwd: target,
-				timeout: 3_000,
-				env: { ...process.env, NO_COLOR: "1" },
-			});
-			const header = existsSync(report) ? readFileSync(report, "utf8").match(/<testsuites\b[^>]*>/)?.[0] ?? "" : "";
+			const reports = mkdtempSync(join(root, "reports-"));
+			const report = join(reports, "junit.xml");
+			const proc = sandbox(target, ["test", "--timeout=1000", "--reporter=junit", "--reporter-outfile=/reports/junit.xml", `./${testFile}`], 3_000, reports);
+			const header = lstatSync(report, { throwIfNoEntry: false })?.isFile() ? readFileSync(report, "utf8").match(/<testsuites\b[^>]*>/)?.[0] ?? "" : "";
 			const count = (name: string) => Number(header.match(new RegExp(`\\b${name}="(\\d+)"`))?.[1] ?? 0);
 			return { exit: proc.exitCode, tests: count("tests"), failures: count("failures"), assertions: count("assertions"), skipped: count("skipped") };
 		};
@@ -425,7 +439,7 @@ const RANGES: TaskSpec = {
 	].join(" "),
 	requirements: [
 		{ id: "r1", text: "src/ranges.ts exports mergeRanges as a function." },
-		{ id: "r2", text: "mergeRanges sorts unordered input by start." },
+		{ id: "r2", text: "mergeRanges returns a new array sorted by start." },
 		{ id: "r3", text: "mergeRanges merges overlapping and endpoint-touching ranges." },
 		{ id: "r4", text: "mergeRanges keeps disjoint ranges separate." },
 		{ id: "r5", text: "mergeRanges returns [] for empty input." },
@@ -440,7 +454,7 @@ const RANGES: TaskSpec = {
 			return results;
 		}
 		const probe = moduleProbe(workspace, file, "mergeRanges", `
-	const call = (value) => { try { return { value: fn(value) }; } catch (error) { return { error: String(error), rangeError: error instanceof RangeError }; } };
+	const call = (input) => { try { const value = fn(input); return { value, fresh: Array.isArray(value) && value !== input }; } catch (error) { return { error: String(error), rangeError: error instanceof RangeError }; } };
 	report({
 		ok: true,
 		value: {
@@ -460,7 +474,8 @@ const RANGES: TaskSpec = {
 			const call = (key: string): Record<string, unknown> => asRecord(value[key]) ?? {};
 			const same = (key: string, expected: unknown): boolean => JSON.stringify(call(key)["value"]) === JSON.stringify(expected);
 			results.push(result(RANGES, "r1", true, "mergeRanges is exported and callable"));
-			results.push(result(RANGES, "r2", same("unsorted", [[1, 3], [5, 7]]), `observed ${JSON.stringify(call("unsorted"))}`));
+			const reused = ["unsorted", "overlapping", "touching", "disjoint", "empty"].filter(key => call(key)["fresh"] === false);
+			results.push(result(RANGES, "r2", same("unsorted", [[1, 3], [5, 7]]) && reused.length === 0, `observed ${JSON.stringify({ unsorted: call("unsorted"), reused })}`));
 			results.push(result(RANGES, "r3", same("overlapping", [[1, 4]]) && same("touching", [[1, 3]]), `observed ${JSON.stringify({ overlapping: call("overlapping"), touching: call("touching") })}`));
 			results.push(result(RANGES, "r4", same("disjoint", [[1, 2], [4, 5]]), `observed ${JSON.stringify(call("disjoint"))}`));
 			results.push(result(RANGES, "r5", same("empty", []), `observed ${JSON.stringify(call("empty"))}`));
@@ -519,7 +534,8 @@ interface RunResult {
 	eventCount: number;
 	eventDigest?: string;
 	observedModels?: string[];
-	toolReplay?: "verified" | "missing" | "partial";
+	toolReplay?: "verified" | "missing" | "partial" | "legacy";
+	agentTestRun?: "passed" | "failed" | "unverified";
 	artifactDigest?: string;
 	deliverableEvidence?: "verified" | "legacy" | "missing-artifacts";
 	verifierVersion?: number;
@@ -600,6 +616,28 @@ function observedModels(events: Record<string, unknown>[]): string[] {
 		}
 	}
 	return [...models];
+}
+
+// A verifier run is not evidence that the agent ran the requested tests.
+function agentTestRun(events: Record<string, unknown>[], task: string): RunResult["agentTestRun"] {
+	const pending = new Set<string>();
+	let status: RunResult["agentTestRun"] = "unverified";
+	for (const event of events) {
+		const id = event["toolCallId"];
+		if (event["toolName"] !== "bash" || typeof id !== "string") continue;
+		if (event["type"] === "tool_execution_start") {
+			const command = asRecord(event["args"])?.["command"];
+			if (typeof command !== "string") continue;
+			const match = /^bun\s+test(?:\s+(?:\.\/)?(tests\/[a-z]+\.test\.ts))?$/u.exec(command.trim());
+			if (match && (!match[1] || match[1] === `tests/${task}.test.ts`)) pending.add(id);
+		} else if (event["type"] === "tool_execution_end" && pending.delete(id)) {
+			const result = asRecord(event["result"]);
+			const output = textOfMessage(result);
+			status = event["isError"] === true || result?.["isError"] === true ? "failed"
+				: /\b[1-9]\d* pass\b/u.test(output) && /\b0 fail\b/u.test(output) ? "passed" : "unverified";
+		}
+	}
+	return pending.size ? "unverified" : status;
 }
 
 function detectDelivery(events: Record<string, unknown>[]) {
@@ -735,7 +773,7 @@ export function summarizeToolCalls(events: Record<string, unknown>[]): Record<st
 }
 
 function writeJson(path: string, value: unknown, secret?: string): void {
-	const replacer = secret === undefined ? undefined : (_key: string, item: unknown) =>
+	const replacer = (_key: string, item: unknown) =>
 		typeof item === "string" ? redacted(item, secret) : item;
 	writeFileSync(path, `${JSON.stringify(value, replacer, 2)}\n`, "utf8");
 }
@@ -745,10 +783,9 @@ const runIdOf = (arm: Arm, task: TaskSpec, repeat: number): string => `${arm}-${
 async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { path: string; digest: string }, options: Options, token: string | undefined, outRoot: string): Promise<RunResult> {
 	const runId = runIdOf(arm, task, repeat);
 	const runDir = join(outRoot, "runs", runId);
-	const workspace = join(tmpdir(), `jev-wc-${runId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+	mkdirSync(runDir, { mode: 0o700 });
+	const workspace = mkdtempSync(join(tmpdir(), `jev-wc-${runId}-`));
 	const agentDir = join(runDir, "agent");
-	mkdirSync(runDir);
-	mkdirSync(workspace, { recursive: true });
 	mkdirSync(agentDir, { recursive: true });
 
 	const args = [
@@ -756,7 +793,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		"-p",
 		"--mode", "json",
 		"--no-extensions",
-		"-e", extension.path,
+		...(extension.path === "none" ? [] : ["-e", extension.path]),
 		"--no-context-files",
 		"--no-rules",
 		"--no-skills",
@@ -780,7 +817,8 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		env: {
 			...process.env,
 			NO_COLOR: "1",
-			PI_CODING_AGENT_DIR: agentDir,
+			...(options.agentDir === undefined ? { PI_CODING_AGENT_DIR: agentDir }
+				: options.agentDir === "host" ? {} : { PI_CODING_AGENT_DIR: resolve(options.agentDir) }),
 			...(token === undefined ? {} : { DEEPSEEK_API_KEY: token }),
 		},
 		stdout: "pipe",
@@ -810,11 +848,11 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 	const delivery = detectDelivery(events);
 	const toolCalls = summarizeToolCalls(events);
 	const artifacts = join(runDir, "artifacts");
-	const archivedDigest = copyArtifacts(workspace, runDir) ? artifactDigest(artifacts) : undefined;
+	const archivedDigest = copyArtifacts(workspace, runDir, token) ? artifactDigest(artifacts) : undefined;
 	const requirements = archivedDigest === undefined ? [] : await verifyArchivedArtifacts(task, artifacts);
 	const testFile = task.id === "slug" || task.id === "ranges" ? `tests/${task.id}.test.ts` : undefined;
 	const testRun = archivedDigest !== undefined && testFile !== undefined && existsSync(join(workspace, testFile))
-		? runBunTest(workspace, testFile) : undefined;
+		? runBunTest(artifacts, testFile) : undefined;
 	const workspaceFiles = workspacesFiles(workspace);
 
 	const observations = {
@@ -846,6 +884,7 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 		eventDigest: sha256(journal),
 		observedModels: observedModels(events),
 		toolReplay: completeJournal(parsed, events.length) ? "verified" : "partial",
+		agentTestRun: agentTestRun(events, task.id),
 		artifactDigest: archivedDigest,
 		verifierVersion: VERIFIER_VERSION,
 		delivery: delivery.detail,
@@ -868,6 +907,12 @@ async function runOne(task: TaskSpec, arm: Arm, repeat: number, extension: { pat
 
 function summarizeArms(results: RunResult[]) {
 	const stats = (runs: RunResult[]) => {
+		const perRequirement: Record<string, { pass: number; total: number }> = {};
+		for (const run of runs) for (const req of run.requirements) {
+			const score = perRequirement[`${run.task}:${req.id}`] ??= { pass: 0, total: 0 };
+			score.total++;
+			if (req.pass) score.pass++;
+		}
 		const requirementsMet = runs.reduce((sum, item) => sum + item.requirementsMet, 0);
 		const requirementsTotal = runs.reduce((sum, item) => sum + item.requirementsTotal, 0);
 		const verified = runs.filter(item => item.toolReplay === "verified");
@@ -880,7 +925,10 @@ function summarizeArms(results: RunResult[]) {
 			runs: runs.length,
 			delivered: runs.filter(item => item.delivered).length,
 			completed: runs.filter(item => item.delivered && !item.timedOut && item.exitCode === 0).length,
-			fullyPassing: runs.filter(item => item.requirementsMet === item.requirementsTotal && item.requirementsTotal > 0).length,
+			fullyPassing: runs.filter(item => item.deliverableEvidence === "verified" && item.requirementsMet === item.requirementsTotal && item.requirementsTotal > 0).length,
+			agentTestsPassed: verified.filter(item => item.agentTestRun === "passed").length,
+			successful: verified.filter(item => item.agentTestRun === "passed" && item.delivered && !item.timedOut && item.exitCode === 0 &&
+				item.deliverableEvidence === "verified" && item.requirementsMet === item.requirementsTotal && item.requirementsTotal > 0).length,
 			requirementsMet,
 			requirementsTotal,
 			diagnosticCalls,
@@ -891,12 +939,7 @@ function summarizeArms(results: RunResult[]) {
 			meanSeconds: runs.reduce((sum, item) => sum + item.elapsedMs, 0) / runs.length / 1_000,
 			providerErrors: runs.reduce((sum, item) => sum + item.providerErrors.length, 0),
 			failureNotes: runs.reduce((sum, item) => sum + (item.failureNotes?.length ?? 0), 0),
-			perRequirement: Object.fromEntries(
-				[...new Set(runs.flatMap(item => item.requirements.map(req => req.id)))].sort().map(id => {
-					const matches = runs.flatMap(item => item.requirements.filter(req => req.id === id));
-					return [id, { pass: matches.filter(req => req.pass).length, total: matches.length }];
-				}),
-			),
+			perRequirement,
 		};
 	};
 	const baseline = results.filter(run => run.arm === "baseline");
@@ -1010,8 +1053,9 @@ async function loadResults(root: string, verifyArtifacts = false): Promise<RunRe
 			const parsed = parseEvents(journal);
 			const complete = completeJournal(parsed, result.eventCount) &&
 				(result.eventDigest === undefined || result.eventDigest === sha256(journal));
-			result.toolReplay = complete ? "verified" : "partial";
+			result.toolReplay = !complete ? "partial" : result.eventDigest === undefined ? "legacy" : "verified";
 			if (complete) {
+				result.agentTestRun = agentTestRun(parsed.events, result.task);
 				result.toolCalls = summarizeToolCalls(parsed.events);
 				result.observedModels = observedModels(parsed.events);
 				const delivery = detectDelivery(parsed.events);
@@ -1038,7 +1082,8 @@ async function loadResults(root: string, verifyArtifacts = false): Promise<RunRe
 					result.requirements[i]?.text === req.text && typeof result.requirements[i]?.pass === "boolean") &&
 				result.requirements.length === task.requirements.length ? "verified" : "legacy";
 		}
-		if (result.toolReplay === "verified") result.failureNotes = failureNotesOf(result);
+		if (result.toolReplay === "verified" || result.toolReplay === "legacy") result.failureNotes = failureNotesOf(result);
+		else result.agentTestRun = "unverified";
 		if (result.deliverableEvidence === "verified") {
 			result.requirementsMet = result.requirements.filter(item => item.pass).length;
 			result.requirementsTotal = result.requirements.length;
@@ -1064,7 +1109,9 @@ async function main(): Promise<void> {
 	if (arms.includes("baseline") && options.baseline === "") fail("baseline arm needs --baseline");
 	if (!existsSync(options.candidate) && arms.includes("candidate")) fail(`candidate checkout not found: ${options.candidate}`);
 
-	const frozenBaseline = options.baseline !== "" && existsSync(options.baseline) ? extensionFingerprint(options.baseline) : undefined;
+	const frozenBaseline = options.baseline === "none" ? { path: "none", digest: sha256("omp --no-extensions"), files: [] }
+		: options.baseline !== "" && existsSync(options.baseline) ? extensionFingerprint(options.baseline) : undefined;
+	if (arms.includes("baseline") && !frozenBaseline) fail(`no checkout at --baseline ${options.baseline}`);
 	const baselineExtension = arms.includes("baseline") ? frozenBaseline : undefined;
 	const candidateExtension = arms.includes("candidate") ? extensionFingerprint(options.candidate) : undefined;
 	if (arms.includes("candidate") && frozenBaseline !== undefined && candidateExtension !== undefined && frozenBaseline.digest === candidateExtension.digest) {
@@ -1074,6 +1121,8 @@ async function main(): Promise<void> {
 	if (baselineExtension !== undefined) extensions["baseline"] = baselineExtension;
 	if (candidateExtension !== undefined) extensions["candidate"] = candidateExtension;
 	const tasks = selectedTasks(options.tasks);
+	const runCount = tasks.length * arms.length * options.repeats;
+	if (runCount > MAX_RUNS) fail(`--repeats would exceed the ${MAX_RUNS} run limit`);
 	const runsDir = join(options.out, "runs");
 	const occupied = new Set(existsSync(runsDir) ? readdirSync(runsDir) : []);
 	for (const task of tasks) {
@@ -1085,8 +1134,12 @@ async function main(): Promise<void> {
 			}
 		}
 	}
-	const token = resolveToken();
-	mkdirSync(runsDir, { recursive: true });
+	if (!Bun.which("bwrap")) fail("Linux bubblewrap (bwrap) is required to verify generated code");
+	console.log(`${runCount} native runs; wall guard per run: ${options.maxTime + WALL_GRACE_SECONDS}s`);
+	const deepseek = options.model.startsWith("deepseek/");
+	const token = deepseek ? resolveToken() : undefined;
+	const notRun = deepseek && token === undefined;
+	mkdirSync(runsDir, { recursive: true, mode: 0o700 });
 
 	const meta = {
 		mode: "run",
@@ -1102,15 +1155,20 @@ async function main(): Promise<void> {
 		candidate: options.candidate,
 		tasks: tasks.map(task => ({ id: task.id, title: task.title, prompt: task.prompt, requirements: task.requirements })),
 		protocol: "Same prompt, model, thinking level, wall cap and fresh disposable workspace per run; only -e extension differs.",
-		credential: token === undefined ? "omp token deepseek returned no key; provider runs would fail closed" : "omp token deepseek returned a key (not saved)",
+		credential: !deepseek ? "OMP provider authentication" : notRun ? "omp token deepseek returned no key" : "omp token deepseek returned a key (not saved)",
+		agentDir: options.agentDir ?? "isolated",
 		identicalExtensions: frozenBaseline !== undefined && candidateExtension !== undefined && frozenBaseline.digest === candidateExtension.digest,
-		notRun: token === undefined ? "No provider key; no native omp run was attempted." : undefined,
+		notRun: notRun ? "No provider key; no native omp run was attempted." : undefined,
 	};
-	writeJson(join(options.out, "manifest.json"), meta);
-	writeJson(join(options.out, `manifest-${options.arm}.json`), meta);
-	if (token === undefined) {
-		const summary = summarizeResults([], meta);
-		writeJson(join(options.out, "summary.json"), summary);
+	const launch = mkdtempSync(join(options.out, "launch-"));
+	writeJson(join(launch, "manifest.json"), meta);
+	for (const name of ["manifest.json", `manifest-${options.arm}.json`]) {
+		const path = join(options.out, name);
+		if (!existsSync(path)) writeJson(path, meta);
+	}
+	if (notRun) {
+		const path = join(options.out, "summary.json");
+		if (!existsSync(path) && readdirSync(runsDir).length === 0) writeJson(path, summarizeResults([], meta));
 		console.log(`No provider key; wrote not-run manifest at ${options.out}`);
 		return;
 	}
@@ -1123,6 +1181,7 @@ async function main(): Promise<void> {
 				if (extension === undefined) fail(`no extension registered for arm ${arm}`);
 				console.log(`[${arm}] ${task.id} repeat ${repeat} started`);
 				const result = await runOne(task, arm, repeat, extension, options, token, options.out);
+				writeJson(join(result.evidenceDir, "manifest.json"), meta);
 				console.log(`[${arm}] ${task.id} repeat ${repeat}: exit=${result.exitCode} delivered=${result.delivered} requirements=${result.requirementsMet}/${result.requirementsTotal} seconds=${(result.elapsedMs / 1000).toFixed(1)} diagnostics=${Number(result.toolCalls["diagnosticCalls"] ?? 0)}`);
 			}
 		}

@@ -56,7 +56,8 @@ test("review independently reports evidence scope, irrelevant material and a goa
 	expect(toolDetails(result)["claims"]).toMatchObject([{ verdict: "scope_error" }, { verdict: "undecidable", relevance: "extraneous" }]);
 	expect(toolDetails(result)["sections"]).toMatchObject([{ relevance: "relevant" }, { relevance: "extraneous" }]);
 	expect(toolText(result)).toContain(request);
-	expect(toolText(result)).toContain(excerpt);
+	expect(toolText(result)).toContain(source);
+	expect(toolDetails(result)["claims"]).toMatchObject([{ evidence: [{ quote: excerpt }] }, { evidence: [] }]);
 	expect(toolText(result)).toContain("proxy");
 	expect(await pi.emit("session_stop", stopEvent(), ctx)).toEqual([undefined]);
 });
@@ -200,6 +201,38 @@ test.each(["foreground", "background", "late launch", "same scope"])("fact-check
 	expect((await verify())["claims"]).toMatchObject([{ verdict: mode === "same scope" ? "supported" : "unverified_excerpt" }]);
 	await pi.emit("tool_result", toolResultEvent("bash", { command }, excerpt), ctx);
 	expect((await verify())["claims"]).toMatchObject([{ verdict: "supported" }]);
+});
+
+test("Git reads keep independent citations across a late result, a workspace edit and a failed reread", async () => {
+	const judge = answeringJudge({
+		coverage: { label: "complete" }, objective: { label: "answered" },
+		fact_0: { label: "supported" }, relevance_0: { label: "relevant" }, section_0: { label: "relevant" },
+	});
+	const { pi, ctx } = await start(request, judge.judge);
+	const path = `${source}:1-4:raw`;
+	const read = (rev: string, text: string) => ({
+		...asRecord(toolResultEvent("read", { path, rev }, text)), toolCallId: rev,
+	});
+	const old = read("main~1", excerpt);
+	const recent = read("release/v2", "valve_profile=elm");
+	await pi.emit("tool_call", old, ctx);
+	await pi.emit("tool_call", recent, ctx);
+	await pi.emit("tool_result", recent, ctx);
+	await pi.emit("tool_result", toolResultEvent("read", { path }, "working copy"), ctx);
+	await pi.emit("tool_result", old, ctx);
+	const verify = async (locator: string, quote: string, verdict: string) => {
+		const claim = { ...params.claims[0], evidence: [{ source: locator, quote }] };
+		const details = toolDetails(await pi.callTool("jev_fact_check", { artifact: claim.quote, claims: [claim] }, ctx));
+		expect(details["claims"]).toMatchObject([{ verdict }]);
+	};
+	await verify(path, "working copy", "supported");
+	await pi.emit("tool_result", toolResultEvent("write", { path: source, content: "updated" }, "OK"), ctx);
+	await verify(path, "working copy", "unverified_excerpt");
+	await verify(`git-rev://main~1:${path}`, excerpt, "supported");
+	await verify(`git-rev://release/v2:${path}`, "valve_profile=elm", "supported");
+	await pi.emit("tool_result", toolResultEvent("read", { path, rev: "main~1" }, "not found", true), ctx);
+	await verify(`git-rev://main~1:${path}`, excerpt, "unverified_excerpt");
+	await verify(`git-rev://release/v2:${path}`, "valve_profile=elm", "supported");
 });
 
 test.each(["failed batch", "path list", "write after trailing raw selector"])("fact-check invalidates only local source aliases affected by %s", async mode => {
@@ -448,4 +481,16 @@ test.each([
 	expect(toolText(result)).toContain(scenario.guidance);
 	const submitted = asRecord(judge.calls[0]?.state)?.["claims"];
 	expect(submitted).toMatchObject([{ statement, evidence }]);
+});
+
+test("a claim whose statement occurs verbatim in the draft needs no separate quote", async () => {
+	const { pi, ctx } = await start(request);
+	const result = await pi.callTool("jev_fact_check", { artifact, claims: [{ statement: "The greenhouse roof is green.", evidence: [] }] }, ctx);
+	expect(toolText(result)).not.toContain("Fact-check not run");
+});
+
+test("a claim that is not in the draft names the claim it cannot quote", async () => {
+	const { pi, ctx } = await start(request);
+	const result = await pi.callTool("jev_fact_check", { artifact, claims: [{ statement: "The trial saved 40% water.", evidence: [] }] }, ctx);
+	expect(toolText(result)).toContain("Fact-check not run: claim 1");
 });

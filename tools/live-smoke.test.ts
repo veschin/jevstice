@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -105,7 +106,14 @@ interface ReplaySummary {
 	runs: { arm: string; toolReplay: string; toolCalls: { diagnosticCalls: number }; requirements: { pass: boolean }[] }[];
 	comparison?: { pairs: number; requirementsMetDelta: number; requirementsTotalDelta: number };
 	byArm: { candidate: { runs: number } };
+	observedByArm: { candidate: { perRequirement: Record<string, { pass: number; total: number }> } };
 	excludedRuns: Record<string, string>;
+}
+
+function sealJournal(dir: string) {
+	const file = join(dir, "result.json");
+	const eventDigest = createHash("sha256").update(readFileSync(join(dir, "events.ndjson"))).digest("hex");
+	writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), eventDigest }));
 }
 
 function saveJournal(dir: string, model = "model", stopReason = "stop"): void {
@@ -114,6 +122,7 @@ function saveJournal(dir: string, model = "model", stopReason = "stop"): void {
 		JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", provider: "test", model, stopReason }] }),
 		"",
 	].join("\n"));
+	sealJournal(dir);
 }
 
 function replayCli(root: string, ...args: string[]) {
@@ -164,6 +173,7 @@ test("replay derives delivery and failure notes from a complete journal instead 
 				content: [{ type: "text", text: dir === baseline ? "Final response." : "   " }],
 			}] }),
 		].join("\n"));
+		sealJournal(dir);
 	}
 	const summary = replay(root, "--verify-artifacts");
 	expect(summary.runs).toMatchObject([
@@ -180,6 +190,54 @@ test("replay derives delivery and failure notes from a complete journal instead 
 	expect(summary.byArm).toMatchObject({
 		baseline: { delivered: 1, failureNotes: 0 }, candidate: { delivered: 0, failureNotes: 4 },
 	});
+}));
+
+test("a complete legacy journal without a digest is readable but not matchable", () => replayFixture(root => {
+	for (const arm of ["baseline", "candidate"]) {
+		const dir = saveRun(root, arm, 1);
+		mkdirSync(join(dir, "artifacts"));
+		saveJournal(dir);
+		if (arm === "candidate") {
+			const path = join(dir, "result.json");
+			const data = JSON.parse(readFileSync(path, "utf8"));
+			delete data.eventDigest;
+			writeFileSync(path, JSON.stringify(data));
+		}
+	}
+	const summary = replay(root, "--verify-artifacts");
+	expect(summary.runs[1]?.toolReplay).toBe("legacy");
+	expect(summary.comparison).toBeUndefined();
+}));
+
+test("mixed tasks retain distinct scores and range verification rejects an input returned by reference", () => replayFixture(root => {
+	for (const [i, task] of ["slug", "ranges"].entries()) {
+		const dir = saveRun(root, "candidate", i + 1, { task });
+		mkdirSync(join(dir, "artifacts", "src"), { recursive: true });
+		if (task === "ranges") writeFileSync(join(dir, "artifacts", "src/ranges.ts"), `
+export function mergeRanges(ranges) { return ranges.sort(([a], [b]) => a - b); }
+`);
+	}
+	const summary = replay(root, "--verify-artifacts");
+	expect(summary.runs[1]?.requirements[1]?.pass).toBe(false);
+	expect(summary.observedByArm.candidate.perRequirement).toMatchObject({
+		"slug:r1": { pass: 0, total: 1 }, "ranges:r1": { pass: 1, total: 1 },
+	});
+}));
+
+test("generated modules cannot read parent environment or host files", () => replayFixture(root => {
+	const dir = saveRun(root, "candidate", 1);
+	mkdirSync(join(dir, "artifacts", "src"), { recursive: true });
+	const marker = join(root, "private.txt");
+	writeFileSync(marker, "fixture");
+	writeFileSync(join(dir, "artifacts", "src/slug.ts"), `
+import { existsSync } from "node:fs";
+if (process.env.PRIVATE_PROBE || existsSync(${JSON.stringify(marker)})) throw new Error("host visible");
+export function slugify(input) { return input.toLowerCase(); }
+`);
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--summarize", root, "--verify-artifacts"], { env: { ...process.env, PRIVATE_PROBE: "fixture" } });
+	expect(run.exitCode, run.stderr.toString()).toBe(0);
+	expect(JSON.parse(readFileSync(join(root, "summary.json"), "utf8")).runs[0].requirements[0].pass).toBe(true);
 }));
 
 test("cached deliverable verdicts are excluded when archived artifacts change", () => replayFixture(root => {
@@ -218,6 +276,7 @@ test.each(["root", "nested", "cyclic"])("artifact replay excludes archives with 
 test.each([
 	["--repeats", "0"], ["--repeats", "1.5"], ["--repeats", "Infinity"],
 	["--max-time", "NaN"], ["--max-time", "2147424"], ["--tasks", ","],
+	["--repeats", "999999"], ["--typo", "1"], ["--arm", "baseline"], ["--thinking", "wrong"],
 ])("comparison refuses invalid %s=%s before starting OMP", (flag, value) => replayFixture(root => {
 	writeFileSync(join(root, "omp"), "#!/bin/sh\ntouch \"$TMPDIR/omp-started\"\n", { mode: 0o755 });
 	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
@@ -262,6 +321,47 @@ touch "$TMPDIR/provider-started"
 	expect(JSON.parse(readFileSync(join(out, "summary.json"), "utf8"))).toMatchObject({
 		notRun: "No provider key; no native omp run was attempted.", runs: [],
 	});
+}));
+
+test("an unsuccessful key lookup cannot replace another run's manifest or summary", () => replayFixture(root => {
+	saveRun(root, "baseline", 1);
+	for (const name of ["manifest.json", "manifest-candidate.json", "summary.json"]) writeFileSync(join(root, name), "previous");
+	writeFileSync(join(root, "omp"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "candidate", "--tasks", "slug", "--repeats", "1", "--out", root], {
+		env: { ...process.env, PATH: `${root}:${process.env.PATH}` },
+	});
+	expect(run.exitCode, run.stderr.toString()).toBe(0);
+	for (const name of ["manifest.json", "manifest-candidate.json", "summary.json"]) expect(readFileSync(join(root, name), "utf8")).toBe("previous");
+}));
+
+test("host Codex control uses no DeepSeek key or extension and records agent test execution", () => replayFixture(root => {
+	writeFileSync(join(root, "omp"), `#!/bin/sh
+if [ "$1" = token ]; then touch "$TMPDIR/key-requested"; exit 1; fi
+for arg in "$@"; do if [ "$arg" = "-e" ]; then exit 2; fi; done
+printf '%s\\n' '{"type":"session"}' '{"type":"tool_execution_start","toolCallId":"t","toolName":"bash","args":{"command":"bun test tests/slug.test.ts"}}' '{"type":"tool_execution_end","toolCallId":"t","toolName":"bash","result":{"content":[{"type":"text","text":"1 pass, 0 fail"}]}}' '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-codex","model":"gpt-6-luna","stopReason":"stop","content":[{"type":"text","text":"done"}]}]}'
+`, { mode: 0o755 });
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "baseline", "--baseline", "none", "--agent-dir", "host", "--model", "openai-codex/gpt-6-luna",
+		"--tasks", "slug", "--repeats", "1", "--out", root], { env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root } });
+	expect(run.exitCode, run.stderr.toString()).toBe(0);
+	expect(existsSync(join(root, "key-requested"))).toBe(false);
+	expect(replay(root).runs[0]).toMatchObject({ delivered: true, agentTestRun: "passed", extension: "none" });
+}));
+
+test("a provider credential in a generated artifact is never archived", () => replayFixture(root => {
+	writeFileSync(join(root, "omp"), `#!/bin/sh
+if [ "$1" = token ]; then echo fixture-secret; exit 0; fi
+mkdir src
+echo "$DEEPSEEK_API_KEY" > src/slug.ts
+printf '%s\\n' '{"type":"session"}' '{"type":"agent_end","messages":[]}'
+`, { mode: 0o755 });
+	const run = Bun.spawnSync([process.execPath, new URL("./workflow-comparison.ts", import.meta.url).pathname,
+		"--arm", "candidate", "--tasks", "slug", "--repeats", "1", "--out", root],
+		{ env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root } });
+	expect(run.exitCode, run.stderr.toString()).toBe(0);
+	expect(existsSync(join(root, "runs/candidate-slug-r1/artifacts/src/slug.ts"))).toBe(false);
+	expect(replay(root).runs[0]).toMatchObject({ deliverableEvidence: "missing-artifacts" });
 }));
 
 test.skipIf(!Bun.which("mkfifo"))("a fresh comparison preserves observations when a deliverable is a FIFO", () => replayFixture(root => {

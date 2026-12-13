@@ -243,6 +243,8 @@ test.skipIf(process.env["JEV_TEST_NATIVE_BASELINE"] !== "1")("mounted consultati
 			{ PATH: process.env["PATH"] ?? "", TYPESAFE_API_KEY: secret, TYPESAFE_BASE_URL: server.url.href });
 		const mounted = report.receipts.find((row: { arm: string }) => row.arm === "native-mounted");
 		const direct = report.receipts.find((row: { arm: string }) => row.arm === "direct-native-request");
+		expect(report.receipts.filter((row: { arm: string }) => row.arm === "native-mounted")).toHaveLength(1);
+		expect(mounted.judgeQuestions.map((q: { name: string }) => q.name)).toEqual(["consult"]);
 		expect(report.comparisons.nativeVsDirect).toMatchObject({
 			identicalRequest: true, mounted: { status: "passed", decision: "yes" }, direct: { status: "passed", decision: "no" },
 		});
@@ -265,10 +267,12 @@ test.skipIf(process.env["JEV_TEST_NATIVE_BASELINE"] !== "1")("native diagnostics
 		const report = await runBaseline(["--out", path], { PATH: process.env["PATH"] ?? "" }, nativeScript);
 		expect(report.overlap.replies).toEqual({ first: "yes", second: "no" });
 		expect(report.outcome.mountedContext).toMatchObject({ pending: { status: "pending" }, settled: { approved: true } });
+		expect(report["independent-integration"].passed).toBe(true);
+		expect(report["component-only-integration"].falseConfirmation).toBe(false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-}, 20_000);
+}, 60_000); // Twelve isolated host sessions; each RPC operation still has its own deadline.
 
 test.skipIf(process.env["JEV_TEST_NATIVE_BASELINE"] !== "1")("only the isolated OMP fixture can use its local judge relay", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "jev-native-relay-test-"));

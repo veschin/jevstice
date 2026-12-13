@@ -24,11 +24,11 @@ interface ExtensionHost extends PiApi {
 function createJevExtension(): (pi: ExtensionHost) => void {
 	return pi => {
 		const config = loadJevConfig({ cwd: process.cwd() });
-		const judge = createTypeSafeJudge({
-			resolveKey: memoizedApiKeyResolver(process.env),
-			model: POLICY.defaultModel,
-		});
-		createJevController({ judge, config, zod: pi.zod, context: createContextArchive(process.cwd()) }).register(pi);
+		const resolveKey = memoizedApiKeyResolver(process.env);
+		const judge = createTypeSafeJudge({ resolveKey, model: POLICY.defaultModel });
+		// The host's `judge` role picks the model when it resolves one on the TypeSafe provider.
+		const judgeForModel = (model: string) => createTypeSafeJudge({ resolveKey, model });
+		createJevController({ judge, judgeForModel, config, zod: pi.zod, context: createContextArchive(process.cwd()) }).register(pi);
 	};
 }
 

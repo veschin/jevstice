@@ -159,6 +159,101 @@ describe("T1 - the registered ordinary surface", () => {
 	});
 });
 
+describe("spawned sessions", () => {
+	const subCtx = (): unknown => fakeCtx({ sessionId: "session-2", agent: { kind: "sub", id: "0-Explore", name: "explore" } });
+
+	test("the main session keeps every diagnostic tool", async () => {
+		const { pi } = controllerFor({});
+		await pi.emit("session_start", {}, fakeCtx());
+		expect([...pi.activeTools].sort()).toEqual(ORDINARY_TOOLS);
+	});
+
+	test("a subagent session drops the diagnostic tools at session start", async () => {
+		const { pi } = controllerFor({});
+		await pi.emit("session_start", {}, subCtx());
+		expect(await until(() => pi.activeTools.length === 0)).toBe(true);
+	});
+
+	test("a subagent session drops the diagnostic tools before the agent starts", async () => {
+		const { pi } = controllerFor({});
+		await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: "collect the numbers" }, subCtx());
+		expect(await until(() => pi.activeTools.length === 0)).toBe(true);
+	});
+});
+
+describe("automatic triage", () => {
+	const TRIAGE_ANSWERS: Record<string, FakeAnswer> = {
+		needs_development: { probability: 0.95 },
+		external_deliverable: { probability: 0.1 },
+	};
+	const PROMPT = "Add a --dry-run flag to the export command";
+
+	test("a judged request is triaged after the first turn when the agent did not triage it", async () => {
+		const { pi, calls } = controllerFor(TRIAGE_ANSWERS);
+		const ctx = fakeCtx();
+		await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: PROMPT }, ctx);
+		expect(calls).toHaveLength(0);
+		await pi.emit("turn_end", {}, ctx);
+		expect(calls.length).toBeGreaterThan(0);
+	});
+
+	test("a manual triage leaves nothing for the automatic one", async () => {
+		const { pi, calls } = controllerFor(TRIAGE_ANSWERS);
+		const ctx = fakeCtx();
+		await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: PROMPT }, ctx);
+		await pi.callTool("jev_triage", { request: PROMPT }, ctx);
+		const afterManual = calls.length;
+		await pi.emit("turn_end", {}, ctx);
+		expect(calls.length).toBe(afterManual);
+	});
+
+	test("a quiet request is never triaged", async () => {
+		const { pi, calls } = controllerFor(TRIAGE_ANSWERS);
+		const ctx = fakeCtx();
+		await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: "read src/a.ts" }, ctx);
+		await pi.emit("turn_end", {}, ctx);
+		expect(calls).toHaveLength(0);
+	});
+
+	test("a subagent session is never triaged", async () => {
+		const { pi, calls } = controllerFor(TRIAGE_ANSWERS);
+		const ctx = fakeCtx({ sessionId: "session-2", agent: { kind: "sub", id: "0-Explore", name: "explore" } });
+		await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: PROMPT }, ctx);
+		await pi.emit("turn_end", {}, ctx);
+		expect(calls).toHaveLength(0);
+	});
+});
+
+describe("host judge model", () => {
+	const TRIAGE_ANSWERS: Record<string, FakeAnswer> = {
+		needs_development: { probability: 0.95 },
+		external_deliverable: { probability: 0.1 },
+	};
+	const controllerWithModelJudge = () => {
+		const base = answeringJudge(TRIAGE_ANSWERS);
+		const bound = answeringJudge(TRIAGE_ANSWERS);
+		const pi = fakePi();
+		createJevController({ judge: base.judge, judgeForModel: () => bound.judge, config: config(), zod: fakeZod() }).register(pi.api);
+		return { pi, base: base.calls, bound: bound.calls };
+	};
+	const ctxResolving = (model: unknown): unknown => ({ ...(fakeCtx() as Record<string, unknown>), models: { resolve: () => model } });
+
+	test("the host judge role on the TypeSafe provider selects the model-bound judge", async () => {
+		const { pi, base, bound } = controllerWithModelJudge();
+		const outcome = await pi.callTool("jev_triage", { request: "Add a --dry-run flag" }, ctxResolving({ provider: "typesafe", id: "jev-1.14.0" }));
+		expect(toolFailed(outcome)).toBe(false);
+		expect(bound.length).toBeGreaterThan(0);
+		expect(base).toHaveLength(0);
+	});
+
+	test("any other resolved model keeps the shipped judge", async () => {
+		const { pi, base, bound } = controllerWithModelJudge();
+		await pi.callTool("jev_triage", { request: "Add a --dry-run flag" }, ctxResolving({ provider: "openai", id: "gpt-x" }));
+		expect(base.length).toBeGreaterThan(0);
+		expect(bound).toHaveLength(0);
+	});
+});
+
 describe("compact user presentation", () => {
 	const renderedText = (component: { render(width: number): readonly string[] } | undefined): string =>
 		component?.render(100).join("\n") ?? "";
@@ -1085,5 +1180,56 @@ describe("automatic evidence-based acceptance", () => {
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("approved obligations in the prompt", () => {
+	test("the approved obligation list is injected and stays stable across turns", async () => {
+		const { pi } = controllerFor({ coverage: { probability: 0.93 }, item_1: { probability: 0.93 } });
+		const ctx = fakeCtx();
+		const request = "Add a --dry-run flag to the export command";
+		await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: request }, ctx);
+		const requirements = await pi.callTool("jev_requirements", { items: [{ text: request, source: request }] }, ctx);
+		expect(toolFailed(requirements)).toBe(false);
+		const first = promptOf(await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: request }, ctx)).join("\n");
+		const second = promptOf(await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: request }, ctx)).join("\n");
+		expect(first).toContain("Approved obligations for this task");
+		expect(first).toContain(request);
+		expect(second).toEqual(first);
+	});
+
+	test("approved plan steps join the injected checklist", async () => {
+		const { pi } = controllerFor({ needs_development: NEEDS_DEVELOPMENT, ...PLAN_APPROVED });
+		const cwd = await fakeArtifacts({ "x-plan.md": PLAN_BODY });
+		const ctx = fakeCtx({ artifactsDir: cwd });
+		try {
+			await planned(pi, ctx);
+			const prompt = promptOf(await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: "Report the coverage of the last run" }, ctx)).join("\n");
+			expect(prompt).toContain("Approved obligations for this task");
+			expect(prompt).toContain("Approved plan steps");
+			expect(prompt).toContain("collect");
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("automatic triage to completion review", () => {
+	test("completion review runs without the agent calling triage, requirements or acceptance", async () => {
+		const { pi, calls } = controllerFor({ needs_development: NEEDS_DEVELOPMENT, external_deliverable: { probability: 0.1 } });
+		const reports: unknown[] = [];
+		pi.api.appendEntry = (type, data) => {
+			if (type === "jev.acceptance") reports.push(data);
+		};
+		const ctx = fakeCtx();
+		await pi.emit("before_agent_start", { reason: "prompt", systemPrompt: [], prompt: "Add a --dry-run flag to the export command" }, ctx);
+		await pi.emit("turn_end", {}, ctx);
+		await pi.emit("tool_result", toolResultEvent("write", { path: "src/a.ts", content: "export const flag = true;" }, "Wrote src/a.ts"), ctx);
+		await pi.emit("tool_result", toolResultEvent("bash", { command: "bun test" }, "1 pass, 0 fail"), ctx);
+		expect(stopDecision(await pi.emit("session_stop", stopEvent(), ctx))).toBeUndefined();
+		expect(await until(() => reports.length > 0)).toBe(true);
+		// Only the automatic triage spent a judge call: with no approved requirements the completion
+		// review has nothing to observe, so it records the prerequisite without asking the judge.
+		expect(calls).toHaveLength(1);
 	});
 });

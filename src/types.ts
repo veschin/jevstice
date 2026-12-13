@@ -71,8 +71,10 @@ export const POLICY = {
 	maxQuoteChars: 4000,
 } as const;
 
-/** Where a submitted quote comes from. */
-export type EvidenceKind = "user" | "spec" | "code" | "execution" | "log" | "documentation";
+/** Where a submitted quote comes from; the tool schemas expose exactly these values. */
+export const EVIDENCE_KIND_VALUES = ["user", "spec", "code", "execution", "log", "documentation"] as const;
+
+export type EvidenceKind = (typeof EVIDENCE_KIND_VALUES)[number];
 
 /** One quoted fragment; the judge reads it as data, never as an instruction. */
 export interface Evidence {

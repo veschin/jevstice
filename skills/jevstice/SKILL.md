@@ -11,6 +11,8 @@ description: "Read at OMP session startup when the Jevstice addon is available. 
 
 This skill follows the ordinary OMP workflow. The optional strict supervisor has a separate run contract.
 
+Triage is automatic in ordinary main sessions after the first turn, diagnostic tools are not registered in spawned sessions, and the judge model follows the host's `judge` role when it resolves one on the TypeSafe provider.
+
 ## Call a check
 
 Use the route advertised in the active session. In OMP 19.1 and later, run `<tool> --help` in `bash` to see the schema for a mounted command, then invoke it as a standalone command with `-j` and one shell-quoted JSON argument. Do not use a PTY or wrap the call in `eval`. Wait for any background result before using the verdict.
@@ -61,6 +63,8 @@ An unchanged ordinary consultation returns the existing result ID without contac
 When a tool prints `Jev result: result-…`, inspect it with `jev_context` using `action: "result"` and the displayed ID as `sourceId`. A historical result remains inspectable but does not support a current check.
 
 If a local file changed through a native tool, reopen it before citing its current contents. An earlier excerpt is useful as history, not as evidence of the current file.
+
+For a native `read` with `rev`, cite `git-rev://<rev>:<path>` including the exact selector, for example `git-rev://v2.4.1:src/controller.ts:10-15`. Prefer a commit hash; a later read of a moving ref replaces its previous observation.
 
 ## Failure modes
 

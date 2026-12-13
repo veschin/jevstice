@@ -1,5 +1,113 @@
 # Jevstice handoff
 
+## Jevstice 2.4.1 release candidate
+
+The isolated release candidate contains the patch at
+`/tmp/jevstice-v2.4.1-release.upkS6J/release.patch` on commit `50595cfd31`.
+Typecheck, Code Guard, and `JEV_TEST_NATIVE_BASELINE=1 bun test` passed:
+1,078 passed, 0 failed, and 2 existing TODOs. The native OMP 19.4.1
+probe and all 11 saved outcome cases passed without provider requests.
+Logs, the source archive, and its SHA-256 checksum are under
+`/tmp/jevstice-v2.4.1-release.upkS6J`. The candidate excludes uncommitted demo,
+site, and local receipt changes.
+
+GitHub published [Jevstice 2.4.1](https://github.com/veschin/jevstice/releases/tag/v2.4.1)
+on 2026-12-02. Both `origin/main` and `v2.4.1` resolve to
+`0dddeaf9a2d07da84a21ff5fcf2c04e49f6cbab8`. The published release receipt is
+`/tmp/jevstice-v2.4.1-release.upkS6J/published-release.json`.
+
+## Actionable ordinary diagnostics
+
+The saved quota run remains inconclusive: Jev selected `deviates` at 0.99 and cited the
+joint run at 0.56, below the 0.60 floor. The result retains that unconfirmed citation and
+reports the local `batch:6` versus `4` failure separately. Its next action is to inspect
+the existing command and output, not rerun it unchanged.
+
+Verification: `bun run typecheck`, deep Code Guard (11 files), 300 focused tests, and 85
+selected scenarios passed. The independent native probe passed on OMP 19.4.1
+(`/tmp/jev-native-diagnostics-9Iu0OA/summary.json`). The saved-provider replay covered
+all 11 outcome cases with no missing stages or provider calls
+(`/tmp/jev-ordinary-final.46RPit.json`). This verifies local interpretation and host
+delivery, not a change in live judge quality.
+
+Freshness follow-up: an ordinary native `read` of A no longer supports a current fact check
+after Bash overwrites the file with B. A late read receipt for A is also rejected; a fresh
+read of B is usable, and the original diagnostic remains inspectable as historical.
+`bun run typecheck`, deep Code Guard, 130 focused tests, and 92 selected scenarios passed.
+The [native probe](/tmp/jev-native-diagnostics-vbsd2E/summary.json) and
+[11-case saved replay](/tmp/jev-local-freshness-replay.MknDKp.json) passed without
+provider calls.
+
+Receipt-conflict follow-up: a confident positive answer backed by a failed execution
+now stays inconclusive at requirement, plan-task, and integrated levels. The original
+quota receipt still retains the low-confidence citation and the separate failed run.
+`bun run typecheck`, deep Code Guard, 287 focused tests, and 85 selected scenarios passed.
+The [native probe](/tmp/jev-native-diagnostics-ivxgfz/summary.json) recorded one judgment
+for the failed verification across acceptance and completion, no false confirmation,
+and no confirmed defect. The [saved replay](/tmp/jev-receipt-conflict-replay.EFjebP.json)
+retained all 11 outcome cases without provider calls.
+
+Citation-disposition follow-up: a below-floor citation remains inconclusive even when
+another citation is usable. It is not recast as missing evidence or as a confirmed defect.
+`bun run typecheck`, deep Code Guard, 290 focused tests, and 85 selected scenarios passed.
+The [native probe](/tmp/jev-native-diagnostics-DCNCBj/summary.json) matched the result ID
+and citation uncertainty across the tool, status, and model feedback. The
+[11-case saved replay](/tmp/jev-citation-disposition.sxknzk.json) used no provider calls.
+
+Outage-reuse follow-up: repeated outcome requests on unchanged evidence reuse the
+unavailable result. Fresh verification can replace it without losing the exact historical
+record. In the [native probe](/tmp/jev-native-diagnostics-Gou60Z/summary.json), the
+unchanged request made zero additional judge dispatches and fresh evidence made one.
+`bun run typecheck`, deep Code Guard, 290 focused tests, 85 selected scenarios, and the
+[11-case saved replay](/tmp/jev-outage-replay.6hOQ8i.json) passed without provider calls.
+
+Plan-freshness follow-up: ordinary outcome retains the artifact-specific stale reason
+and rechecks the bound bytes even when the judge returns an outage. Changed plan
+sections need another review only if the diagnostic is still useful. Typecheck, deep
+Code Guard, 294 focused tests, and 102 selected scenarios passed (one existing TODO).
+The [native probe](/tmp/jev-native-diagnostics-PTuSYJ/summary.json) recorded zero task
+judge dispatches for a modified plan and successful session completion. The
+[11-case saved replay](/tmp/jev-plan-replay.e0pLS1.json) used no provider calls.
+
+Citation-action follow-up: inconclusive outcomes name the retained candidate IDs to
+inspect, including successful commands and code excerpts. This does not confirm the
+candidates. Typecheck, deep Code Guard, 297 focused tests, and 102 selected scenarios
+passed (one existing TODO). The [native probe](/tmp/jev-native-diagnostics-LjGu7Q/summary.json)
+matched the candidate action across the tool, status, and model feedback. The
+[11-case saved replay](/tmp/jev-candidate-replay.5IhhG3.json) used no provider calls.
+
+Exit-only follow-up: a failed Bash invocation with no verifier output no longer
+supports a confirmed defect, even if Jev confidently selected `deviates`. The
+receipt and unconfirmed candidate remain visible. A recorded assertion mismatch
+can still support a defect. Typecheck, deep Code Guard, 300 focused tests, and
+102 selected scenarios passed (one existing TODO). The
+[native probe](/tmp/jev-native-diagnostics-2VVMeZ/summary.json) and
+[11-case saved replay](/tmp/jev-exit-only-replay.GXsGgU.json) used no provider calls.
+
+Component-evidence follow-up: a confident positive integrated verdict cannot reuse
+accepted task evidence while ignoring another failed execution. The original task
+citation stays unconfirmed for integration, and the next action names the failed
+receipt without calling it a defect. The [native probe](/tmp/jev-native-diagnostics-hyKe30/summary.json)
+also verified that separate passing joint evidence can establish integration despite an
+unrelated failed check. Typecheck, deep Code Guard, 300 focused tests, 102 selected
+scenarios (one existing TODO), and the [11-case replay](/tmp/jev-component-replay.nd6ozk.json)
+passed without provider calls.
+
+Evidence-label follow-up: when numbered options have identical headings, the judge sees
+a bounded literal excerpt around the first difference; the full receipts and their IDs
+are unchanged. The [native probe](/tmp/jev-native-diagnostics-yA1iJP/summary.json) checked
+this on two long Bash commands with the same retained heading. Typecheck, deep Code
+Guard, 301 focused tests, 102 selected scenarios (one existing TODO), and the
+[11-case saved replay](/tmp/jev-label-replay.8xaDpM.json) passed without provider calls.
+
+Consultation-reuse follow-up: unchanged ordinary consultations return the original
+result ID and answer, including an inconclusive candidate or an outage; current
+bindings still require fresh plan bytes. The [native probe](/tmp/jev-native-diagnostics-0Cb7PS/summary.json)
+observed one dispatch on the original consultation, none on the duplicate, and one
+after a work revision change. Typecheck, deep Code Guard, 303 focused tests, 102
+selected scenarios (one existing TODO), and the [11-case replay](/tmp/jev-consult-replay.ZqJy68.json)
+passed without provider calls.
+
 ## Consultation and outcome evidence
 
 Ordinary outcome rejects verification that spans an observed workspace mutation, including a
@@ -164,11 +272,162 @@ The host owns tool execution and completion. The optional strict supervisor keep
 owner-authorized roots, resource limits, effect identity, durable ledger and pending-effect
 reconciliation; Jev verdicts are evidence inside that runtime, not authority.
 
+## Shared diagnostics and optional issue and TODO workflows
+
+The two ordinary tools are optional. `jev_issue` separates author preparation and exact tracker
+readback from developer understanding, development and delivery acceptance. A developer can reject
+a proposed cause without losing an evidenced requirement. Delivery uses observed checks run after
+the referenced development result and the last tracked edit, not submission text. `jev_todo`
+separates necessity, useful checks, coverage, resumption, and cleanup. Neither tool grants
+permission or makes external changes.
+
+Ordinary results have session-local IDs. The current result may cite an earlier requirements, plan,
+or fact-check result; amended inputs do not confer the earlier result. The project `TODO.md` retains
+checks and their actual evidence across sessions. Its remaining items distinguish implementation
+evidence, production judgment gaps, and checks that require a tracker authorization or an owner
+cleanup threshold.
+
+Current verification, including the successful native GitHub readback, the inconclusive editorial
+verdict, and the GitLab authentication failure, is recorded in
+[the native runs](tools/README.md#shared-diagnostics-and-optional-workflows).
+
 ## OMP 19.1 command routing
 
 OMP 19.1 replaced `xd://` with shell tool commands. The bundled skill and the ordinary injected
 workflow now follow the active host inventory. The strict supervisor keeps its Jev tools direct.
 See [the native routing smoke](tools/README.md#omp-191-command-routing) for observed dispatches.
+
+## Bundled Jevstice skill
+
+OMP 19.0.1 returned `Unknown skill: jevstice` from an isolated linked checkout before the
+skill was added. A fresh process outside the checkout then loaded the bundled skill with
+both `omp plugin link <checkout>` and `omp --no-extensions -e <checkout>`. The owner's
+existing profile loaded the same skill and the startup instruction from global `AGENTS.md`.
+All three sessions listed one `/jev` and one `/jev-status`. See [the smoke notes](tools/README.md#bundled-skill-discovery)
+for commands and local evidence. The packaging change did not alter the runtime or judge.
+
+## Issue 3 task acceptance
+
+See `tools/README.md` for the executed synthetic baseline and fresh native OMP result. The
+focused acceptance and lifecycle command passed 489 tests with two pending. The deep code
+guard and the standalone TypeScript check for the baseline runner passed. The frozen cohort
+does not measure how often production sessions pass acceptance.
+
+## Issue 2 review diagnostics — 2026-11-20
+
+The isolated candidate passed `bun run typecheck` and `bun test` (911 passed, 0 failed, 2 pending).
+The native OMP fact-check returned `contradicted` with `correct_claim` for the swapped benchmark
+condition. The native editorial review flagged an explicit register violation at sentence scope
+and skipped an existing-issue review as out of scope. The final direct benchmark and host logs
+are linked in `tools/README.md`. The judge model and confidence floor did not change.
+
+The managed issue-acceptance skill loaded in a fresh OMP process and separated an observed
+failure from an unsupported cause and remedy. It is installed locally; the tracker is unchanged.
+
+## Compact user output — 2026-11-17
+
+The controller uses the host's injected `Text` component for compact tool results, mode messages,
+automatic action/acceptance diagnostics and status. Expanded views retain complete text, including
+results beyond the evidence-excerpt limit. Model content, structured diagnostics and delivery
+options remain intact. The strict adapter forwards presentation capabilities; its control tool
+and wake messages also render compactly. No host setting or dependency was added.
+
+Observed verification:
+
+- `bun test tests/controller.test.ts tests/state.test.ts tests/controllerLifecycle.test.ts tests/autonomy.test.ts`:
+  161 passed, 0 failed, 881 assertions.
+- `guard.py --deep` over the six changed TypeScript files: clean; TypeScript passed.
+  Prettier and ESLint were skipped because the repository has no configuration for them.
+- A fresh real OMP terminal loaded a disposable probe extension and displayed all five ordinary
+  custom-message types without leaking full diagnostic text into collapsed output. Native `Text`
+  wrapped at 32 and 80 columns; expanded tools/messages preserved the complete originals.
+  Evidence: `/tmp/jev-output-native-proof.json`. The probe source was removed.
+
+This verifies presentation, not production-judge accuracy or full strict-run acceptance.
+Restart an already-loaded OMP host to pick up the changed registration.
+
+## Lean workflow and owner-facing configuration — 2026-11-18
+
+The ordinary default is short and task-sensitive: register the objective, check the derived
+requirements before a change, then validate one observed outcome before final delivery. Plan,
+architecture, background per-action and automatic completion-acceptance checks are opt-in by making
+and approving a plan; those tools remain callable outside that path. Tool results and structured
+diagnostics remain the model's record.
+
+Mode, action and acceptance transcript messages use `nextTurn` with `triggerTurn: false` and
+are stripped from provider context. Completion status uses the host UI directly while the
+interactive session is still busy, so it is visible without queuing another turn. `/jev-status`
+still exposes the detailed transcript card. During a busy mode change its mode-only instruction
+may enter provider context at the next natural turn boundary. Configuration problems go only to
+the owner's UI with their exact text; session start sends no `jev.config` message.
+
+`bun test` passed 935 tests with 6,086 assertions. Two named scenarios remain pending: native plan
+mode and ordinary persistence across restart. The scenario runner rejects any other unimplemented
+scenario. The deterministic diagnostic smoke verified that a negative result and a judge outage
+remain advisory (`/tmp/jev-live-smoke-ncYoOt`). A native OMP session showed one collapsed row per
+mounted Jev call and the full result after expanding (`/tmp/jev-native-card-final-dNWfN0`).
+
+Notification regression: OMP 18.22.2 reproduced an extra assistant reply with the pre-release
+default delivery. With non-waking transcript delivery alone, the extra reply was gone but the
+automatic status was not visible. The busy-session UI path showed status and both simulated
+unavailable acceptance notices with exactly one assistant reply. Terminal and transcript evidence:
+`/tmp/jev-notice-proof-USuhMa` and `/tmp/jev-notice-fixed-RpUuul`. The controller and scenario
+regression run passed 353 tests with two existing pending scenarios.
+
+The published `v2.3.0` tree (`780be058135d57046ca7ef21cc7247891a3f7699`) passed
+`bun install --frozen-lockfile`, `bun run typecheck`, and `bun test` (892 passed, two pending).
+`bun tools/live-smoke.ts direct --scenario diagnostics` passed in the same clean snapshot.
+Local evidence: `/tmp/jevstice-2.3.0-tVlMz7/test.log` and `/tmp/jev-live-smoke-tlpfnt`.
+
+The frozen DeepSeek Flash comparison delivered four of four tasks in each arm and met all 24
+independently checked requirements in each arm. The revised arm used four explicit diagnostic
+calls versus 45 and averaged 13.6 seconds versus 77.6. It skipped both checks in the two slug trials;
+the two range outcome checks remained inconclusive. These trials show less diagnostic work with
+no measured drop in delivery or quality, not a quality gain or universal uptake.
+Evidence: `evidence/workflow-comparison/final-20261118T075334Z/run/summary.json`.
+
+## Anti-slop protocols — 2026-11-17
+
+`jev_anti_slop` now exposes Russian and English numbered editing protocols through its canonical
+catalog and normal review results. Four independent built-in checks cover symbols, wording,
+syntax and coherence in addition to supplied rules. New findings include the affected quotation
+and a correction instruction. The executor still edits the text, and findings remain diagnostic.
+
+Recognized Russian and English submissions accept `rules: []`; other languages need explicit rules.
+Assertion-free instructions accept `claims: []` without inventing a claim. Empty claim lists do
+not verify factual assertions omitted from a submission. The protocols preserve uncertainty,
+negation, exact names, quotations, code and technical notation.
+
+Observed evidence at `/tmp/jev-antislop-final-0ucPiC`:
+
+- `bun test tests/anti-slop.test.ts tests/activities.test.ts tests/controller.test.ts`:
+  197 pass, 0 fail, 979 assertions.
+- `bun test tests/scenarios/run.test.ts --test-name-pattern 'jev_anti_slop|jev_diagnostics'`:
+  54 pass, 0 fail, 726 assertions; unrelated scenarios were filtered out.
+- Deep code guard checked nine changed TypeScript files with no findings; the final fixture
+  correction also passed the deep guard. TypeScript ran; formatter and linter channels were
+  skipped because this checkout has no corresponding configuration.
+- Production-judge Russian and English noisy examples produced quoted style findings; some
+  checks were inconclusive, so neither noisy example was recorded as clean.
+- Both clean instruction samples received clean production-judge reviews.
+- Both protected-quotation samples received no style finding, but their meta-text checks were
+  inconclusive. They are not clean-review evidence.
+- Two isolated real OMP sessions using `deepseek/deepseek-flash` with low thinking exited 0,
+  removed the filler and decorative symbols, submitted the revised exact Russian/English text
+  through the native tool route, and received clean reviews.
+
+The earlier probe at `/tmp/jev-antislop-protocol-WY39Os` exposed ambiguity around imperative
+sentences and a single instruction being compared with its own occurrence. The syntax rules
+now allow implied-subject imperatives; relevance excludes self-comparison and review declarations.
+An unsupported-language selector regression also failed before inherited object properties were
+excluded and passed afterward. These targeted results do not prove that every weaker model will
+follow the protocol or that every judge answer will settle. Existing OMP processes need restarting
+to load the new catalog and code.
+
+The task's manual course check was inconclusive (`on_course`, confidence 0.56), not an approval
+or a proven deviation. Several background action checks were also inconclusive. Developer review
+was inconclusive at confidence 0.13 and established no defect. Those diagnostics are retained
+separately from the observed execution results.
 
 ## Superseded features and unfinished claims
 
@@ -341,6 +600,11 @@ The original separate running ai-wizard/together session was not resumed or prov
 
 ## Normative Gherkin artifacts
 
+> **Historical snapshot.** The counts and "no runner" status below describe the pre-runner audit and
+> are retained unchanged. The current suite executes every scenario in
+> `tests/scenarios/run.test.ts`; missing steps fail unless the two allowlisted unimplemented cases
+> remain, and a supported allowlist entry fails the contract.
+
 Thirteen Sol agents were launched in parallel, one for each ordinary Jev tool plus the optional strict control tool. Their scenarios describe intended behavior, not a transcription of implementation. Each file contains source references and an `Implementation audit` comment section separating static implementation, static discrepancies and unverified behavior.
 
 At the stop snapshot there were **13 files and 332 Scenario/Scenario Outline definitions**; Examples rows are not counted separately:
@@ -424,3 +688,100 @@ The following are open static findings unless explicitly identified as fixed abo
 4. Exercise actual production Jev and real OMP native/device routes for the repaired transitions. A real judge with an in-process fake host is not a full real-host test. Never retry unchanged uncertain judgments to obtain a favorable answer.
 5. Run the narrow regression after each fix, then integrated tests/typecheck/code guard once at the end. Record observed outputs and remaining gaps; never equate owner continuation, counts or an open finding with approval.
 6. Only report whole-addon reliability/acceptance if evidence covers it. Current work has **not** proved all invariants, full autonomy acceptance or guaranteed freedom from future deadlocks.
+
+## 2026-12-11 - native integration and obstruction pass (uncommitted, version staged 2.5.0)
+
+Commands and literal results:
+
+- `bun test`: `1163 pass`, `0 fail`, `3 skip`, `2 todo`, `6988 expect() calls`, `Ran 1168 tests across 42 files`.
+- `bun run typecheck`: `$ tsc --noEmit`, no diagnostics.
+- `bun tools/live-smoke.ts direct --scenario diagnostics`: `PASS direct diagnostics: negative verdict and outage stayed truthful while work continued. Evidence: /tmp/jev-live-smoke-rl8hkT`.
+- `bun tools/live-smoke.ts host --scenario workflow --model minimax-code/MiniMax-M4 --max-time 200`: `FAIL host workflow: host smoke failed: - the workflow never ran the bun test command. Evidence: /tmp/jev-live-smoke-KcSZ2Y`. The earlier cause (`jev_triage details.needsDevelopment was never true`) is fixed by the registered-task replay; the remaining cause is not diagnosed.
+- Real-host capture (omp 19.4.11, local capture provider, tiktoken cl100k): subagent start scout `26982 -> 6904`, swarm-worker `17446 -> 7099`, swarm-scout `15683 -> 6218`; main start `33026 -> 19888` after the addon and prompt trims. Addon footprint in the main prompt: `+1006` tokens (system `+933`, tools `+73`) against the same session without the extension.
+- Recorded failure classes over the last 14 days (session scan): jev_requirements 23 errors, all "a non-empty owner request is required when no ordinary objective has been captured"; jev_fact_check 17 errors, 15 of them the quote/statement/excerpt rule; jev_anti_slop 15 errors, 13 of them the caller-supplied digest and evidence kind; jev_consult 3 errors, all an invalid context source id.
+
+Not verified: the host workflow smoke still fails; no strict-autonomy run; no release tag, commit or publish.
+
+## 2026-12-11 - host smoke failure diagnosis (no code change)
+
+`bun tools/live-smoke.ts host --scenario workflow --model minimax-code/MiniMax-M4 --max-time 200` failed with
+`the workflow never ran the bun test command`. `bun tools/live-smoke.ts verify-existing --out /tmp/jev-live-smoke-KcSZ2Y --scenario workflow`
+reproduces it: `"events": 1225, "pass": false, "problems": ["the workflow never ran the bun test command"]`.
+
+Cause, read from `/tmp/jev-live-smoke-KcSZ2Y/omp-events.jsonl`: the run executed the expected command ten times as
+`bun test tests/slug.test.ts 2>&1; echo "exit=$?"` and `bun test tests/slug.test.ts; echo "exit=$?"`, and zero times as the
+exact string. `tools/live-smoke.ts` accepts only `command.trim().replace(/\s+/g, " ") === expectedCommand`, so no run
+matched. The module was written after the plan review, so the earlier check passed.
+
+This is the oracle's exact-match rule against a model that appends an exit echo, not an addon defect. The earlier cause
+(`jev_triage details.needsDevelopment was never true`) was the automatic triage and is fixed by the registered-task replay.
+Relaxing the oracle is an owner decision and was not made here.
+
+## 2026-12-11 - requirements request binding and post-change obstruction numbers
+
+- `bun test`: `1164 pass`, `0 fail`, `3 skip`, `2 todo`, `6993 expect() calls`. `bun run typecheck`: no diagnostics.
+- `bun tools/live-smoke.ts direct --scenario diagnostics`: see the literal result recorded in `tools/README.md`.
+- Recorded class fixed: `jev_requirements` with a `request` that differs from the captured owner message before a task is
+  registered (9 occurrences in the last 14 days). The captured message is used and the result says so; a request registered by
+  triage still cannot be replaced (FR-34).
+- Obstruction measurement over sessions: last 14 days `2349` Jev results with `147` invalid-input results; since the first code
+  edit today (`2026-12-11 14:00`) `41` Jev results with `0` invalid-input results from actual calls - the two textual matches in
+  that window are this session's own analysis output quoting the earlier errors.
+
+## 2026-12-11 - automatic chain verification
+
+- Added `tests/controller.test.ts` case "completion review runs without the agent calling triage, requirements or acceptance":
+  a judged prompt, one `turn_end` (automatic triage), two consequential results and `session_stop` publish a `jev.acceptance`
+  record with no agent-initiated Jev call.
+- `bun test`: `1165 pass`, `0 fail`, `3 skip`, `2 todo`, `6995 expect() calls`. `bun run typecheck`: no diagnostics.
+- No `src/` change since the last live direct smoke (`PASS`, `/tmp/jev-live-smoke-P302qK`).
+
+## 2026-12-11 - automatic paths spend no judge call when nothing can change
+
+The automatic chain test now asserts `calls` has exactly one entry after `session_stop`: the automatic triage. The completion
+review publishes its `jev.acceptance` record as a prerequisite and asks the judge nothing, because no approved requirements belong
+to the registered task. `bun test`: `1165 pass`, `0 fail`, `6996 expect() calls`; `bun run typecheck`: no diagnostics.
+
+## 2026-12-11 - host smoke on openai-codex/gpt-6-luna
+
+`bun tools/live-smoke.ts host --scenario workflow --model openai-codex/gpt-6-luna --max-time 240`:
+`FAIL host workflow: host smoke failed: - the pre-plan write to 'src/slug.ts' never executed - the workflow never wrote src/slug.ts
+after the plan review - the workflow never ran the bun test command. Evidence: /tmp/jev-live-smoke-HHS4zP`.
+
+The evidence holds ten Jev results and none is an error: requirements approved (coverage 0.93, items 0.98 and 0.99), the triage
+replay for the automatically registered task, plan outline approved, three step details approved, finalize approved (0.95), and a
+business acceptance that reports the submitted evidence does not establish every plan topic. The addon did not obstruct; the model
+performed the Jev workflow and none of the implementation the scenario checks.
+
+## 2026-12-11 - matched A/B on openai-codex/gpt-6-luna (throwaway runner)
+
+The repo's `tools/workflow-comparison.ts` cannot authenticate a Codex model: it starts every run with a fresh
+`PI_CODING_AGENT_DIR` and passes only `DEEPSEEK_API_KEY`. A throwaway runner in `/tmp` therefore ran the same two tasks
+(`slug`, `ranges`) through native `omp -p --mode json --no-extensions -e <extension>/src/index.ts --no-context-files --no-rules
+--no-skills --no-lsp --model openai-codex/gpt-6-luna --thinking low --no-title --auto-approve --max-time 300 --no-session`
+in a fresh workspace per run, once per arm and task, three repeats, with the user's real agent directory. Requirements were
+checked independently against the workspace files with `bun -e` probes and `bun test`. The baseline arm is `git archive HEAD`
+(v2.4.1, pre-edit); the candidate arm is this checkout. The runner was deleted after the run; it is not part of the repo.
+
+| Arm | slug | ranges | Runs that delivered |
+| --- | --- | --- | --- |
+| baseline (v2.4.1) | 0/1, 4/5, 4/5 | 7/7, 7/7, 7/7 | 5 of 6 |
+| candidate (this checkout) | 4/5, 4/5, 4/5 | 7/7, 7/7, 7/7 | 6 of 6 |
+
+The failed `slug` requirement is the non-ASCII case in every run of both arms that produced a module. Three repeats on one model
+and two tasks show the candidate does not obstruct delivery and did not lose a run; they do not establish a quality gain.
+
+## 2026-12-11 - repo comparison tool on openai-codex/gpt-6-luna
+
+`bun tools/workflow-comparison.ts --arm both --agent-dir host --model openai-codex/gpt-6-luna --thinking low --repeats 1
+--max-time 300 --out evidence/workflow-comparison/run-20261211-gpt6luna`
+
+Matched cohort of 2 pairs, every run included (`excludedRuns: {}`):
+
+| Arm | Runs | Delivered | Requirements | Diagnostic calls | Mean seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| baseline (archived baseline extension) | 2 | 2 | 12/12 | 10 (5 per run) | 56.1 |
+| candidate (this checkout) | 2 | 2 | 12/12 | 4 (2 per run) | 36.0 |
+
+Deltas: requirements 0, delivered 0, diagnostic calls -6, mean seconds -20.1. One repeat on one model and two tasks, and both
+arms passed every requirement, so this shows equal delivery with fewer judge calls and less wall time, not a quality gain.

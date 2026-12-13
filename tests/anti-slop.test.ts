@@ -870,18 +870,45 @@ describe("FR-55 - review status and advisory default", () => {
 		const observed = { ...deps, verifyObserved: () => false };
 		const first = "Use a test workspace.";
 		const second = "Then check the saved record.";
-		const digest = sha256(first + second);
-		const review = (artifact: string, index: number, documentDigest: string, audience = "external") =>
-			antiSlop(observed, state, params({ artifact, claims: [], inferences: [], audience, part: { index, total: 2, documentDigest } }));
-		expect((await review(first, 1, digest)).ok).toBe(true);
-		expect((await review(second, 2, sha256("Another document." + second))).ok).toBe(true);
+		const document = [first, second];
+		const review = (artifact: string, index: number, parts: readonly string[], audience = "external") =>
+			antiSlop(observed, state, params({ artifact, claims: [], inferences: [], audience, part: { index, total: 2, document: parts } }));
+		expect((await review(first, 1, document)).ok).toBe(true);
+		expect((await review(second, 2, ["Another document.", second])).ok).toBe(true);
 		expect(antiSlopStatus(state, scopeOf(state))).toMatchObject({ complete: false, missing: [1] });
-		expect((await review("Unexpected content.", 2, digest)).ok).toBe(true);
-		expect(antiSlopStatus(state, scopeOf(state))).toMatchObject({ complete: false, missing: [] });
-		expect((await review(second, 2, digest)).ok).toBe(true);
+		// A changed second part is another document, so the first part's review no longer counts.
+		expect((await review("Unexpected content.", 2, [first, "Unexpected content."])).ok).toBe(true);
+		expect(antiSlopStatus(state, scopeOf(state))).toMatchObject({ complete: false, missing: [1] });
+		// Both parts of one document complete the review.
+		expect((await review(first, 1, document)).ok).toBe(true);
+		expect((await review(second, 2, document)).ok).toBe(true);
 		expect(antiSlopStatus(state, scopeOf(state)).complete).toBe(true);
-		expect((await review(second, 2, digest, "another audience")).ok).toBe(true);
+		expect((await review(second, 2, document, "another audience")).ok).toBe(true);
 		expect(antiSlopStatus(state, scopeOf(state)).complete).toBe(false);
+	});
+
+	test("multipart review hashes the submitted document itself instead of trusting a caller digest", async () => {
+		const state = externalState();
+		const { deps } = depsFor(CLEAN_FRAGMENT);
+		const observed = { ...deps, verifyObserved: () => false };
+		const first = "Use a test workspace.";
+		const second = "Then check the saved record.";
+		const document = [first, second];
+		const submit = (part: Record<string, unknown>) =>
+			antiSlop(observed, state, params({ artifact: first, claims: [], inferences: [], audience: "external", part }));
+		const withoutDocument = await submit({ index: 1, total: 2 });
+		expect(withoutDocument.ok).toBe(false);
+		expect(withoutDocument.text).toContain("part.document");
+		const wrongPart = await antiSlop(observed, state, params({ artifact: second, claims: [], inferences: [], audience: "external", part: { index: 1, total: 2, document } }));
+		expect(wrongPart.ok).toBe(false);
+		expect(wrongPart.text).toContain("part.document[0]");
+		const shortDocument = await submit({ index: 1, total: 2, document: [first] });
+		expect(shortDocument.ok).toBe(false);
+		const disagreeingDigest = await submit({ index: 1, total: 2, document, documentDigest: sha256("Another document.") });
+		expect(disagreeingDigest.ok).toBe(false);
+		expect(disagreeingDigest.text).toContain("part.documentDigest does not match part.document");
+		const agreeingDigest = await submit({ index: 1, total: 2, document, documentDigest: sha256(first + second) });
+		expect(agreeingDigest.ok).toBe(true);
 	});
 
 	test("advisory records an incomplete review and keeps a blocker recorded as a diagnostic", async () => {

@@ -329,6 +329,7 @@ function fixtureResponse(id: CaseId, { state, questions }: SdkRequest) {
 				legend: { 0: score.criteria[0], 1: score.criteria[1], 2: score.criteria[2] }, probabilities: { 0: 0.32, 1: 0.45, 2: 0.23 } };
 			return recordedChoice(id === "invalid-choice" ? "unoffered" : "hold_B_only");
 		}
+		if (name.startsWith("failure_evidence_")) return recordedChoice("relevant");
 		const label = name === "integration" ? integratedLabels[id] : name.startsWith("cleanup_") ? "none" : labels[name];
 		return label === undefined ? undefined : recordedChoice(label);
 	};
@@ -415,12 +416,16 @@ function matchesOutcomeRequest(receipt: Receipt, material: unknown, questions: r
 	const matches = (items: readonly JudgeQuestion[]) =>
 		sha256(JSON.stringify({ state: material, questions: buildQuestions(items), model: receipt.request.model })) === receipt.requestDigest;
 	if (matches(questions)) return true;
-	// Version 1 receipts may predate descriptive evidence options. Only those option
-	// descriptions can differ; material, instructions, candidate IDs and their order must match.
+	// Old integrations have no failure-relevance answers. Bind the exact old questions;
+	// an absent answer cannot establish that a failed observation was unrelated.
+	const original = receipt.judgeQuestions.some(question => question.name.startsWith("failure_evidence_"))
+		? questions : questions.filter(question => !question.name.startsWith("failure_evidence_"));
+	if (original.length !== questions.length && matches(original)) return true;
+	// Version 1 receipts may also predate descriptive evidence options.
 	const evidence = asRecord(material)?.["submittedEvidence"];
 	if (!Array.isArray(evidence)) return false;
 	const byId = new Map(evidence.map(asRecord).map(item => [item?.["id"], item]));
-	const historical = (firstLine: boolean) => questions.map(question => {
+	const historical = (firstLine: boolean) => original.map(question => {
 		const planned = question.name === "task_basis" || question.name === "integration_basis";
 		if ((!planned && !/^requirement_\d+_(?:code|execution)$/u.test(question.name)) || question.options === undefined) return question;
 		return { ...question, options: Object.fromEntries(Object.entries(question.options).map(([id, meaning]) => {
@@ -431,7 +436,7 @@ function matchesOutcomeRequest(receipt: Receipt, material: unknown, questions: r
 				const heading = quote.split("\n", 1)[0]!.trim();
 				return [id, `${kind}: ${heading || source || id}`.slice(0, 180)];
 			}
-			return [id, planned ? source ?? `numbered ${kind} observation ${id}` : `${kind} observation ${id} in submittedEvidence`];
+			return [id, planned ? typeof source === "string" ? source : `numbered ${kind} observation ${id}` : `${kind} observation ${id} in submittedEvidence`];
 		})) };
 	});
 	return matches(historical(true)) || matches(historical(false));

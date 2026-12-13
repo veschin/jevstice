@@ -11,6 +11,11 @@ passing results, and no run retries unchanged material to obtain a favorable ans
 
 ## 2.4.1 verification
 
+The final isolated candidate passed typecheck, deep Code Guard, and the full test
+suite with `JEV_TEST_NATIVE_BASELINE=1` (1,078 passed, 0 failed, 2 existing TODOs).
+The OMP 19.4.1 native probe and all 11 saved outcome cases passed without provider
+requests. Exact logs: `/tmp/jevstice-v2.4.1-release.upkS6J`.
+
 The commands below ran on the selected release diff applied to a clean 2.4.0 snapshot.
 Logs and replay output are under `/tmp/jevstice-2.4.1-klWCEl`.
 
@@ -126,6 +131,97 @@ The 2.3.1 release passed 968 tests (two pending) and the deep TypeScript check.
 An OMP 18.22.2 terminal probe with a deterministic judge showed one status entry with the settled
 outcome and no separate verdict in the transcript (`/tmp/jev-footer-p3qpLi/pane.txt`).
 
+The research fact-check controller and scenario run passed 368 tests (two pending), including
+six focused cases for activation, evidence scope, relevance, missing claims, continuation and
+judge outage. The deep TypeScript check passed. A native OMP probe loaded the extension and read
+the test source, but its next model turn timed out before a fact-check call; live judgment was not
+verified (`/tmp/jev-fact-check.ZUNgnO/host.jsonl`).
+
+## Shared diagnostics and optional workflows
+
+`bun test` passed 1,002 tests with two pending and `bun run typecheck` passed. The deep guard passed.
+The controller/state regression reproduced then repaired stale queued diagnostics after a duplicate
+host prompt event. It establishes one staleness mechanism, not why every older mounted call
+was discarded. The registered plan check linked the approved requirements and both status
+surfaces treated the plan as historical after an unreviewed edit. The native plan probe did not
+reach the tools: the agent model returned `402 Insufficient Balance`
+(`/tmp/jev-plan-native.FdqHAX/native.jsonl`).
+
+```text
+jev-todo-v1 T-03 4d9d4dd8a9480cd8797670f13e63af19d7f3b31eff0ea455fb188a08e2e3003d verified
+TODO resume: next J-02; ready J-02, A-04, F-04, S-04, I-04, T-03, T-04, T-05.
+```
+
+That line is the observed OMP 19.1 result from a fresh native read of `TODO.md:raw` and
+`jev_todo -j '{"action":"resume","source":"TODO.md:raw"}'`, without reproducing the backlog in the
+command (`/tmp/jev-epics-native.DhUiIi/native.jsonl`). In the Bun fixture, changing one task's input
+invalidates its verification and leaves its dependent waiting and an independent task ready.
+A second fresh session reread the retained report, returned `T-03: verified; report applicable`,
+and declined cleanup without an owner threshold (`/tmp/jev-todo-persist.tFtowZ/native.jsonl`).
+Another native run identified an unrelated rename and a status-only scenario that could pass
+despite duplicate storage; it did not establish reuse of the supplied assertion on that run
+(`/tmp/jev-todo-review.ICwZ18/native.jsonl`).
+
+The native GitHub read used `gh api --hostname github.com repos/cli/cli/issues/15120`. OMP displayed
+768 bytes from a 3,874-byte result. The same-target issue check rejected the clipped display before
+the fix and confirmed the exact issue after reading the host's full spill file
+(`/tmp/jev-gh-verify.I6mq9O/native.jsonl`, `/tmp/jev-gh-spill.eiTITs/native.jsonl`). GitLab returned
+HTTP 401 in the public native probe. In an isolated fixture the actual `glab` client sent one
+GET to `/api/v4/projects/team%2Fsub%2Fproject/issues/42` and the registered issue check confirmed
+the exact GitLab readback (`/tmp/jev-glab-local.CP8UVL/verification.json`). No issue was posted,
+edited, or closed.
+
+The linked developer path has a controller regression that separates a supported requirement from
+a rejected cause, refuses the cause as a development step, and requires the exact verification
+after the referenced development result and the last tracked edit. An amended tracker body cannot
+reuse the development result. The first fresh OMP probe also reproduced a native readback
+rejection: the model's JSON omitted only the LF that terminated stdout
+(`/tmp/jev-issue-phases.tMCSXY/native.jsonl`). The registered tool now uses the original complete
+observed stdout in that case; it still rejects clipped output or different issue content.
+On the next fresh run, OMP confirmed `filed` and the live judge supported one verification
+obligation but did not settle whole-issue coverage or the historical cause
+(`/tmp/jev-issue-phases.tMCSXY/native-fixed.jsonl`). The registered regression now also checks
+that such a supported obligation can reach development and that open coverage still prevents
+whole-issue acceptance, even after its check runs.
+The final code passed `bun test` (1,003 passed, two pending, zero failed), `bun run typecheck`,
+and the deep code guard.
+In a fresh OMP session with an executed baseline, the live judge reviewed `understand` and
+`develop`. The pre-development run did not count for `accept`; a fresh run did. This used a
+disposable local tracker response, not an external tracker write
+(`/tmp/jev-issue-phases.tMCSXY/native-executed.jsonl`).
+
+```text
+jev-todo-v1 I-05 517b772e00b2adc032a013431d725b37c59a3b2e056902523251b423cf1999e9 verified
+{"status":"development_ready","resultId":"result-4","coverage":null,"open":[],"missing":null,"checks":[]}
+{"status":"not_accepted","resultId":"result-5","coverage":null,"open":[],"missing":["bun test imports.test.ts"],"checks":[]}
+{"status":"accepted","resultId":"result-6","coverage":null,"open":[],"missing":null,"checks":[{"segment":"segment-2","verdict":"supported"}]}
+```
+
+The live fact-check supported 42 transfers with retries on and contradicted 42 with retries off
+using the same observed source. Coverage and relevance stayed inconclusive on that run
+(`/tmp/jev-review-native.O6v9kE/native.jsonl`).
+
+In a live three-turn OMP session, the initial source remained usable on continuation without a
+reread. The same excerpt was unverified under an unrelated objective
+(`/tmp/jev-fact-turns.c9n_x5mq/native.jsonl`):
+
+```text
+jev-todo-v1 F-04 e23ac6c9d2cb4bf9adf3ec67a5188d5f9cfd8f6fbe604f3232b034c46917bfbc verified
+- "The red sample weighed 42 grams." - supported; unclear.
+- "The red sample weighed 42 grams." - unverified_excerpt; unclear.
+```
+
+The native editorial check reused the exact fact-check as `result-1` and showed its link in
+`jev_context`. Editorial relevance scored 0.79
+against the 0.80 floor, so the editorial check did not pass
+(`/tmp/jev-editorial-native.PfLKP9/native.jsonl`). Multipart and delivery-byte checks ran locally
+with controlled evidence; no external delivery took place.
+
+The native ordinary outcome established a verification-only obligation from `bun test square.test.ts`
+(`1 pass`, `0 fail`) with no code edit in the OMP session (`/tmp/jev-outcome-native.PEktTa/native.jsonl`).
+The registered-controller scenarios separately cover missing observations, automatic completion
+diagnostics, and invalidation after later changes.
+
 There is no continuation command, approval-message override, repair permit or resolution phase.
 `/jev-continue`, `/jev-waive` and `jev_consult mode: "recovery"` are removed; the consult accepts only
 `choice`, `score` and `boolean`. The native `/jev` command switches diagnostics (`off`, `on`, or no
@@ -211,6 +307,18 @@ the judge selected a defect at 0.99 but its evidence citation scored 0.56, below
 floor. Offline replay reproduced the statuses without a second provider call. Captured
 report: `/tmp/jev-audit-live.4Wl6GZ.json`.
 
+The actionable-result replay reinterprets all 11 saved outcome cases without transport.
+For older exports, it checks the exact request digest using the original evidence-option
+descriptions, without changing the observation IDs or questions. The quota joint receipt now
+appears as a local execution failure with an unconfirmed citation. The saved scope controls
+still return `yes` for a cleaned copy and `no` for assessment only; the low-confidence score
+has a nearest level but no decision. Replay does not measure live judge accuracy.
+
+The native probe overwrites A with Bash, rejects both A's write receipt and late verifier,
+and accepts a fresh read of B. `outcome/model.jsonl` captures the pending mounted result and the
+settled model feedback; `/jev-status` reports the automatic check as pending after the turn
+has already completed, then unavailable after the fixture outage.
+
 The JEV-08 archived comparison contains one `slug` task per arm with `openai-codex/gpt-6-luna`
 and the same 60-second limit. Both workspaces passed all five runner requirements. The
 candidate returned a final response; the baseline reached the deadline after producing
@@ -221,11 +329,30 @@ does not attribute the completion difference to the changes.
 `bun tools/workflow-comparison.ts --summarize DIR` recomputes `DIR/summary.json` without running
 archived code. It retains earlier tool counts if the journal is missing or incomplete.
 Help, rejected attempts, and unverified dispatches are separate from receipt-backed calls.
-Only matched runs with a complete native journal and independently verified, unchanged
-deliverables enter a comparative cohort. `--verify-artifacts` reruns checks and mutation
-controls and binds the verdict to the deliverable bytes. Archives with symbolic links or
-other non-regular entries are excluded without running their checks. Use this flag only
-on trusted archives.
+A comparative cohort requires a complete native journal matching its saved digest and
+independently verified, unchanged deliverables. A complete journal without that digest
+is `legacy`: its observations remain readable but it cannot enter the comparison.
+`--verify-artifacts` reruns checks and mutation controls for trusted archives, including
+older verifier versions. Symbolic links and non-regular entries are excluded.
+
+Use `--baseline none` for a control without extensions. Non-DeepSeek models use OMP
+authentication; use `--agent-dir host` for an existing Codex login. Each invocation
+is capped at 100 runs and records its own `launch-*/manifest.json`. Run directories
+retain their manifest; top-level manifests describe the first launch of each kind.
+A failed credential lookup does not replace existing results.
+
+Verifier v4 requires Linux `bwrap` for generated modules, tests and mutation checks.
+These processes see read-only artifacts, system binaries, a private temporary directory,
+an isolated network namespace and a minimal environment. This sandbox does not cover
+the OMP session itself. Use a disposable account for untrusted agents. Selected files
+containing the resolved DeepSeek key or a recognized `sk-` token are not archived.
+Keep raw runs private; this check cannot detect every credential format.
+
+`perRequirement` uses `task:id`. `fullyPassing` counts artifact checks, including a
+new-array check for `ranges`. `successful` also requires delivery, a clean exit before
+timeout and a verified agent test run. `agentTestRun` recognizes standalone `bun test`
+and `bun test tests/<task>.test.ts` receipts with passing Bun output. Other forms can
+remain `unverified`; a verifier invocation cannot establish what the agent ran.
 
 The following table is the historical six-case cohort, not the current expanded run.
 
@@ -244,6 +371,27 @@ approval rates for production sessions.
 A fresh OMP process registered a two-task outline, wrote `clamp.ts`, and ran a Bun check that
 printed `0` and `5`. The native `jev_acceptance` outcome returned two accepted tasks and one
 accepted integrated review, all at revision 2.
+
+## Bundled skill discovery
+
+From outside the checkout, run these in a clean OMP profile with the checkout dependencies
+installed:
+
+```bash
+omp plugin link /path/to/jevstice
+omp read skill://jevstice
+```
+
+The read must return the skill from the linked addon package. A fresh OMP RPC session's
+`get_state` should include one `jevstice` skill entry in `systemPrompt`, and
+`get_available_commands` should list `/jev` and `/jev-status` once each. Passing the checkout
+directory to `omp --no-extensions -e /path/to/jevstice` should expose the same skill and addon
+commands for that invocation without requiring a link.
+
+Observed on OMP 19.0.1: [initial failure, isolated installation, and fresh-session evidence](file:///tmp/jevstice-skill.3414sh).
+The existing user profile returned the same skill and injected the global `AGENTS.md` startup
+instruction. The separate `direct --scenario diagnostics` run confirmed that negative and
+unavailable checks did not stop work (local evidence: `/tmp/jev-live-smoke-ebnIhY`).
 
 ## OMP 19.1 command routing
 
@@ -377,6 +525,34 @@ These local evidence paths are machine-specific. This verification does not esta
 strict-supervisor real-host coverage, comparative demos, release readiness or a whole-project
 Jev acceptance verdict.
 
+## Anti-slop protocol verification — 2026-11-17
+
+The current Russian/English protocol probe is saved at `/tmp/jev-antislop-final-0ucPiC`.
+`summary.json` records the direct results and two real OMP/DeepSeek Flash sessions; the
+`judge-*.json` files retain the direct questions, material and typed answers, while each `host-*`
+directory contains its owner prompt, native events and stderr. No credential is written to evidence.
+
+- Focused module/controller tests: 197 pass, 0 fail, 979 assertions.
+- Filtered anti-slop/diagnostics scenarios: 54 pass, 0 fail, 726 assertions.
+- Deep code guard: nine changed TypeScript files clean; the final fixture correction also passed.
+  TypeScript analysis ran; formatting and linting were skipped because their configurations are absent.
+- Direct noisy Russian and English text: settled style findings with exact quotes and repair
+  instructions, plus inconclusive checks. Neither result was recorded as a clean review.
+- Direct clean instructions: both languages clean.
+- Protected quotations and technical names: no style findings, but meta-text checks inconclusive
+  in both languages. This is not a claim that the complete reviews passed.
+- Native OMP with `deepseek/deepseek-flash`, low thinking: both sessions exited 0, removed the
+  slop from the supplied instructions, called the real anti-slop tool on the revised text, and
+  received clean reviews. The runs used disposable workspaces and published nothing.
+
+The preliminary `/tmp/jev-antislop-protocol-WY39Os` probe was inconclusive for clean imperatives.
+It motivated explicit imperative exceptions and a relevance question that excludes the fragment's
+own occurrence and the review declarations from repetition. The final probe used the changed code;
+no unchanged judgment was repeated to seek approval.
+
+These examples establish the observed editing and tool path, not universal weaker-model success,
+complete judge accuracy, a full-suite result or release readiness.
+
 
 ## Strict autonomy smoke
 
@@ -464,6 +640,19 @@ instead of silently continuing. All twelve scenarios have a recording.
 The recordings depend on the local `vhs`, `ttyd` and `ffmpeg` installations. A missing dependency
 fails the render instead of producing a placeholder.
 
+## Compact-output verification — 2026-11-17
+
+`bun test tests/controller.test.ts tests/state.test.ts tests/controllerLifecycle.test.ts tests/autonomy.test.ts`
+passed 161 tests with 881 assertions. The deep code guard checked the six changed TypeScript files
+and reported clean; formatting/lint channels were skipped because the repository has no configuration.
+
+A fresh real OMP terminal loaded the production controller through a disposable extension.
+It displayed compact status, mode, action-diagnostic, acceptance and configuration messages.
+The collapsed transcript contained no full diagnostic payload. The injected native `Text` component
+wrapped at 32 and 80 columns, and expanded tool/message components preserved their complete text.
+Evidence: `/tmp/jev-output-native-proof.json`; the disposable probe source was removed.
+This was a presentation probe without a production judge call, not whole-addon acceptance.
+
 ## Ordinary workflow comparison and native cards — 2026-11-18
 
 `bun tools/workflow-comparison.ts --arm both --baseline <frozen-baseline> --candidate
@@ -478,6 +667,10 @@ Evidence: `evidence/workflow-comparison/final-20261118T075334Z/run/summary.json`
 The native terminal trace at `/tmp/jev-native-card-final-dNWfN0` shows the mounted plan-review
 prerequisite as `Not checked`, the context lookup as `Complete`, and the full tool text after
 expansion. The deterministic outage smoke passed (`/tmp/jev-live-smoke-ncYoOt`).
+
+The clean `v2.3.0` release snapshot passed `bun run typecheck`, `bun test` (892 passed,
+two pending), and `bun tools/live-smoke.ts direct --scenario diagnostics`.
+Local evidence: `/tmp/jevstice-2.3.0-tVlMz7/test.log` and `/tmp/jev-live-smoke-tlpfnt`.
 
 ## Historical live records
 
@@ -502,3 +695,55 @@ exist. The observed counts are those recorded at the time, not current-suite or 
 judge and the real host - is now this smoke. The repair/recovery scenario machinery was removed with
 the recovery contract; `direct --scenario diagnostics` replaces it with continuation and diagnostic
 truth checks.
+
+## 2026-12-11 - native integration verification
+
+- `bun test` and `bun run typecheck` are green after the last edit (1163 pass, 0 fail).
+- `bun tools/live-smoke.ts direct --scenario diagnostics` passed (`/tmp/jev-live-smoke-rl8hkT`).
+- `bun tools/live-smoke.ts host --scenario workflow --model minimax-code/MiniMax-M4 --max-time 200` failed: the workflow never ran the `bun test` command (`/tmp/jev-live-smoke-KcSZ2Y`).
+- A real-host capture confirmed that spawned sessions no longer carry the diagnostic tool schemas.
+
+## 2026-12-11 - host workflow smoke diagnosis
+
+The host workflow run failed on `the workflow never ran the bun test command`. The evidence shows ten executions of
+`bun test tests/slug.test.ts` with an appended `2>&1; echo "exit=$?"` or `; echo "exit=$?"` and no exact match, while the
+oracle requires exact equality. `verify-existing` reproduces the same problem. No oracle change was made.
+
+## 2026-12-11 - direct diagnostics after the requirements binding change
+
+`bun tools/live-smoke.ts direct --scenario diagnostics` was rerun after the last edit; see the command output recorded with the
+run. The suite is `1164 pass`, `0 fail`.
+
+## 2026-12-11 - automatic triage to completion review
+
+`tests/controller.test.ts` now covers the whole automatic chain: automatic triage on `turn_end`, consequential results, and a
+completion review published at `session_stop` without any agent-initiated Jev call. Suite: `1165 pass`, `0 fail`.
+
+## 2026-12-11 - automatic paths and judge calls
+
+The automatic chain test asserts that only the automatic triage spends a judge call; the completion review without approved
+requirements records a prerequisite and calls the judge zero times.
+
+## 2026-12-11 - host smoke on openai-codex/gpt-6-luna
+
+Failed on the implementation checks, not on any Jev result: ten Jev results, zero errors, plan approved through finalize, and no
+write to `src/slug.ts` and no `bun test` run. Evidence: `/tmp/jev-live-smoke-HHS4zP`.
+
+## 2026-12-11 - matched A/B on gpt-6-luna
+
+A throwaway runner (not `workflow-comparison.ts`, which cannot authenticate a Codex model in its fresh agent directory) compared
+`git archive HEAD` against this checkout on the `slug` and `ranges` tasks, three repeats per arm, model `openai-codex/gpt-6-luna`,
+thinking low, independent requirement checks. Baseline delivered 5 of 6 runs (one `slug` run produced no module); the candidate
+delivered 6 of 6, with the same non-ASCII `slug` requirement failing in both arms. Recorded in `HANDOFF.md`.
+
+## 2026-12-11 - comparison runs on models authenticated in the caller's agent directory
+
+`workflow-comparison.ts` accepts `--agent-dir host`, which keeps the caller's `PI_CODING_AGENT_DIR` instead of a fresh
+per-run directory. Without it only models keyed through the environment (the recorded DeepSeek path) can authenticate inside
+a run. Example: `bun tools/workflow-comparison.ts --arm both --agent-dir host --model openai-codex/gpt-6-luna --repeats 1`.
+
+## 2026-12-11 - matched cohort on gpt-6-luna
+
+`--agent-dir host` run on `openai-codex/gpt-6-luna`, one repeat, two tasks: baseline 12/12 requirements with 10 diagnostic
+calls and 56.1 mean seconds, candidate 12/12 with 4 diagnostic calls and 36.0 mean seconds. Evidence:
+`evidence/workflow-comparison/run-20261211-gpt6luna/summary.json`.

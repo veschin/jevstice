@@ -116,6 +116,8 @@ export interface FakePi {
 	tools: Map<string, PiToolDefinition>;
 	commands: Map<string, (args: string, ctx: unknown) => void>;
 	messages: EmittedMessage[];
+	/** The tool names the host currently exposes, as `getActiveTools` reports them. */
+	activeTools: string[];
 	/** Run every handler registered for an event and collect the returned results. */
 	emit(event: string, payload: unknown, ctx: unknown): Promise<unknown[]>;
 	/** Run one registered tool the way the host does, with an injected context. */
@@ -129,12 +131,14 @@ export function fakePi(): FakePi {
 	const commands = new Map<string, (args: string, ctx: unknown) => void>();
 	const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
 	const messages: EmittedMessage[] = [];
+	const activeTools: string[] = [];
 	const api: PiApi = {
 		on(event, handler) {
 			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
 		},
 		registerTool(tool) {
 			tools.set(tool.name, tool);
+			activeTools.push(tool.name);
 		},
 		registerCommand(name, options) {
 			commands.set(name, options.handler);
@@ -151,12 +155,20 @@ export function fakePi(): FakePi {
 			});
 		},
 		logger: { warn: () => {} },
+		getActiveTools() {
+			return [...activeTools];
+		},
+		setActiveTools(names) {
+			activeTools.splice(0, activeTools.length, ...names);
+			return Promise.resolve();
+		},
 	};
 	return {
 		api,
 		tools,
 		commands,
 		messages,
+		activeTools,
 		async emit(event, payload, ctx) {
 			const results: unknown[] = [];
 			for (const handler of handlers.get(event) ?? []) results.push(await handler(payload, ctx));
@@ -195,13 +207,14 @@ export function toolDetails(result: unknown): Record<string, unknown> {
 }
 
 /** A host context with a session id and an artifact root. */
-export function fakeCtx(options: { artifactsDir?: string | null; sessionId?: string; setStatus?: (key: string, text: string | undefined) => void } = {}): unknown {
+export function fakeCtx(options: { artifactsDir?: string | null; sessionId?: string; setStatus?: (key: string, text: string | undefined) => void; agent?: { kind: "main" | "sub"; id: string; name: string } } = {}): unknown {
 	return {
 		ui: { notify: () => {}, setStatus: options.setStatus },
 		sessionManager: {
 			getArtifactsDir: () => options.artifactsDir ?? null,
 			getSessionId: () => options.sessionId ?? "session-1",
 		},
+		agent: options.agent ?? { kind: "main", id: "Main", name: "main" },
 	};
 }
 

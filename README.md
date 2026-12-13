@@ -193,6 +193,30 @@ Without a registered plan, Jev compares approved requirements with observed code
 A later source change invalidates earlier verification. Business and architecture checks remain
 available separately. A quiet local read or summary does not need a Jev call.
 
+Triage is automatic in ordinary main sessions: after the first turn, a judged request without a
+registered task is triaged once in the background, so requirements, plan review and the completion
+review always have the task they bind to. A later manual `jev_triage` reports the registered task
+instead of judging again. Subagent sessions are never triaged and never receive the diagnostic
+tools.
+
+### Native integration
+
+- Approved obligations and approved plan steps are injected into the system prompt as a stable
+  checklist while they belong to the current task. The text changes only when the approved set
+  changes, so the prompt prefix stays cacheable.
+- The judge model comes from the host when the host resolves one: `ctx.models.resolve("@judge")`
+  on the TypeSafe provider; the shipped `jev-latest` default stays the fallback.
+- Checks run on host hooks (`before_agent_start`, `turn_end`, `tool_result`, `session_stop`,
+  `context`), never on the agent remembering to call a tool.
+- Diagnostic tools stay command-mounted in the main session and are deactivated in spawned
+  sessions, so a subagent carries none of their schemas.
+- Per-turn review belongs to the host's `advisor` role; Jevstice runs no second review loop.
+- The archive keeps only what verification needs: owner messages and approved requirement and plan
+  snapshots, each bound to its exact bytes and digest.
+- omp 19.4.11 exposes no judge or completion call to extensions (`ExtensionAPI` has neither; the
+  SDK exposes only `createAgentSession`), so the TypeSafe SDK remains the transport until the host
+  offers one. Jevstice never creates a session per judge call.
+
 ### Research fact-check
 
 An explicit fact-check or research request, an observed search, or an external read triggers a
@@ -202,6 +226,9 @@ Give each source by the exact locator used to open it. Jevstice checks quoted ma
 recent `read` and `bash` results from that turn. Search snippets alone do not count as evidence.
 For table claims, quote the relevant row with its headings, units, conditions and caption.
 An unambiguous passage in the source can establish a result when the extracted columns are unclear.
+A claim's `quote` may be omitted when the statement itself occurs verbatim in the draft. The result
+text names each claim's verdict, relevance, next action and evidence source; the exact excerpts
+stay in `details`.
 Each verdict gives a next action: reopen an unverified source, add missing context, correct an
 evidenced contradiction, or leave a below-confidence result unresolved.
 
@@ -275,6 +302,10 @@ Russian and English reviews automatically check symbols, wording, syntax and coh
 to the supplied rules. Use `rules: []` when no additional rule is needed; unsupported languages
 still require explicit rules. Use `claims: []` only when the text contains no factual assertions:
 an empty list does not verify claims omitted from the submission.
+
+A multi-part artifact is submitted with `part: {index, total, document}`, where `document` lists
+every part text in index order; the tool computes the document digest itself and checks that the
+reviewed artifact is exactly `document[index-1]`.
 
 Each finding includes the affected quotation and a correction instruction. The tool does not
 rewrite the artifact: the executor edits it and submits the changed exact text for another review.

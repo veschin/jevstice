@@ -49,7 +49,10 @@ export async function captureNativeConsult(
 	out: string, request: string, params: Record<string, unknown>, prior?: string, judge?: Judge,
 ): Promise<{ state: unknown; questions: readonly JudgeQuestion[]; result: Record<string, unknown>; native: NativeConsultReceipt }> {
 	const omp = ompVersion(out);
-	const host = start(out, "native-consult", true, omp, judge);
+	// The comparison has one SDK anchor. Automatic turn-end triage is not a consultation.
+	const host = start(out, "native-consult", true, omp, judge && (async (state, questions) =>
+		questions.length === 1 && questions[0]?.name === "consult" ? judge(state, questions)
+			: { ok: false, kind: "unavailable", problem: "Outside the consultation fixture" }));
 	let stage = "owner_context";
 	try {
 		if (prior !== undefined) await host.finish(await host.prompt(prior, "Recorded the prior input."));
@@ -756,6 +759,7 @@ async function main(): Promise<void> {
 			label: q.name === "detail" ? "ready" : q.name === "task_definition" ? "checkable"
 				: q.name === "task_review" || q.name === "integration" ? "observed"
 				: q.name === "task_basis" ? component?.id : q.name === "integration_basis" ? integration?.id
+				: q.name.startsWith("failure_evidence_") ? "unrelated"
 				: q.mode === "choice" ? "none" : undefined,
 		})) };
 	});

@@ -83,13 +83,19 @@ export const factCheck = async (
 	const sameQuoteEvidence = new Map<string, { source: string; quote: string; verified: boolean; kind: SourceKind | "unobserved" }>();
 	const dataLimit = 4 * POLICY.maxArtifactChars;
 	let chars = artifact.length + objective.length;
-	for (const row of listed) {
+	for (const [index, row] of listed.entries()) {
 		const claim = asRecord(row);
-		const quote = claim?.["quote"];
+		const submitted = claim?.["quote"];
 		const statement = claim?.["statement"];
 		const refs = claim?.["evidence"];
-		if (!nonempty(quote, POLICY.maxQuoteChars) || !artifact.includes(quote) || !nonempty(statement, POLICY.maxQuoteChars) ||
-			!Array.isArray(refs) || refs.length > 8 || unique.has(statement)) return invalid("each distinct claim needs an exact artifact quote, a self-contained statement, and up to eight source excerpts.");
+		// The quote is the caller's verbatim fragment, or the statement itself when that is the
+		// fragment: asking the model to copy text it already submitted only produces refusals.
+		const quote = nonempty(submitted, POLICY.maxQuoteChars) && artifact.includes(submitted) ? submitted
+			: (nonempty(statement, POLICY.maxQuoteChars) && artifact.includes(statement) ? statement : undefined);
+		if (quote === undefined) return invalid(`claim ${index + 1} needs a quote that occurs verbatim in the artifact; submit the exact fragment, or a statement that is itself verbatim.`);
+		if (!nonempty(statement, POLICY.maxQuoteChars) || !Array.isArray(refs) || refs.length > 8 || unique.has(statement)) {
+			return invalid(`claim ${index + 1} needs a self-contained statement distinct from the other claims, and at most eight source excerpts.`);
+		}
 		unique.add(statement);
 		chars += quote.length + statement.length;
 		const evidence = [];
@@ -163,7 +169,7 @@ export const factCheck = async (
 		`Owner request: ${JSON.stringify(objective)}`,
 		`Claim inventory: ${coverage}. ${inventory[coverage as keyof typeof inventory] ?? "Coverage could not be established; check the draft for omitted claims."}`,
 		`Task coverage: ${goal}. ${scope[goal as keyof typeof scope]}`,
-		...checked.map(claim => `- ${JSON.stringify(claim.quote)} - ${claim.verdict}; ${claim.relevance}. ${followUp[claim.verdict][1]} ${relevance[claim.relevance as keyof typeof relevance]}${claim.evidence.map(ref => `\n  ${ref.verified ? ref.kind : "unverified excerpt"}: ${ref.source} - ${JSON.stringify(ref.quote)}`).join("")}`),
+		...checked.map(claim => `- ${JSON.stringify(claim.quote)} - ${claim.verdict}; ${claim.relevance}. ${followUp[claim.verdict][1]} ${relevance[claim.relevance as keyof typeof relevance]}${claim.evidence.map(ref => `\n  ${ref.verified ? ref.kind : "unverified excerpt"}: ${ref.source}`).join("")}`),
 		...topics.filter(topic => topic.relevance !== "relevant").map(topic => `- Topic ${JSON.stringify(topic.quote)} - ${relevance[topic.relevance as keyof typeof relevance]}`),
 		"This review applies only to the submitted draft. Recheck changed factual assertions and disclose unresolved findings.",
 	].join("\n");

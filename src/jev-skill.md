@@ -22,16 +22,19 @@ Call the supervised Jev tools directly by name with the JSON arguments shown in 
 - Recognized literal read and search commands, including safe pipelines, are classified without judgment. Unknown wrappers, executable scripts, delegation and unsupported shell syntax are classified as consequential and judged on their actual payload when they run.
 - In a supervised run, start a change with `jev_triage` carrying the owner's exact words. The ordinary project workflow instead calls `jev_requirements` directly and uses `jev_acceptance` with `{"aspect":"outcome"}` before delivery.
 - Triage records whether the deliverable is external-facing, which is what enables the anti-slop review later.
+- In an ordinary main session the addon triages a judged request by itself after the first turn; a later `jev_triage` reports the registered task instead of judging again. Subagent sessions are never triaged and carry no diagnostic tools.
 
 ## 2. Requirements and the staged plan
 
 - Derive one checkable obligation per part of the owner's request yourself. No owner confirmation step exists or is needed; implementation choices are your decisions, not obligations.
 - `jev_plan_review` runs in order: outline, then one detail per step, then finalize. Each outline requirement exactly matches one approved obligation, and each detail quotes that step's complete artifact section verbatim.
+- Approved obligations and approved plan steps are injected into the prompt as a stable checklist. Deliver each obligation, work through each step, and report any you cannot meet; the list changes only when the approved set changes.
 - Passing steps are retained; rejected steps are revised and resubmitted. A changed artifact reopens the affected steps. The review blocks no file change: work done before final review is recorded as not yet reviewed, and the finding is disclosed.
 
 ## 3. Evidence and trusted sources
 
 - Quote the exact owner words and the exact file text; never paraphrase evidence.
+- Cite a native `read` with `rev` as `git-rev://<rev>:<path>` including the exact line selector. Use a commit hash for a stable reference.
 - After a native tool overwrites a file, use a fresh read for claims about its current contents. A prior local excerpt remains history, not current evidence.
 - A Bash receipt with only an exit status confirms an invocation failure, not a particular requirement defect. Inspect the command and its existing evidence before changing the implementation. If nonzero exit is expected behavior, assert the specific exit and output in a check that passes when they match.
 - A task citation does not resolve an unaddressed failed execution in an integrated check. Inspect that run against the integrated requirement before treating the parts' separate passes as a joint pass.

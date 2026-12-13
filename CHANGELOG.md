@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Fixed
+
+- Git reads preserve separate citations for each `git-rev://<rev>:<path>` and the working tree.
+- Integrated review requires an explicit finding that other failed commands are unrelated
+  before accepting an independent passing observation.
+- Comparison reports separate task scores, test execution by the agent and artifact checks.
+  They exclude digestless journals from matched cohorts and preserve earlier launch metadata.
+  `--baseline none` runs a control without extensions. Codex no longer requires a DeepSeek key.
+  Generated-code verification now requires Linux bubblewrap (`bwrap`).
+
+### Added
+
+- Triage is automatic in ordinary main sessions: after the first turn, a judged request without a
+  registered task is triaged once in the background, so requirements, plan review and the completion
+  review always have the task they bind to. Subagent sessions are never triaged.
+- Approved obligations and approved plan steps are injected into the system prompt as a stable
+  checklist while they belong to the current task, so the judge's work shapes the next turn instead
+  of only auditing the last one. The text changes only when the approved set changes.
+- The judge model follows the host's `judge` role when `ctx.models.resolve("@judge")` resolves a
+  TypeSafe model; the shipped `jev-latest` default stays the fallback.
+
+### Changed
+
+- Diagnostic tools are deactivated in spawned sessions, so a subagent carries none of their schemas.
+- `jev_anti_slop` multipart input takes `part.document` (every part text in index order); the tool
+  computes the document digest itself and checks the reviewed artifact against `document[index-1]`.
+  `part.documentDigest` is still accepted and cross-checked.
+- Evidence `kind` is a schema enum in every tool that accepts evidence.
+- `jev_fact_check` accepts a claim without `quote` when the statement itself occurs verbatim in the
+  draft. Its result text names each claim's verdict, relevance, next action and evidence source;
+  the exact excerpts stay in `details`.
+- A requirements call without a captured objective returns a named prerequisite instead of calling
+  the submission malformed. A repeated triage for an already registered request reports that task
+  with `needsDevelopment` instead of a prerequisite.
+- A requirements call whose `request` differs from the captured owner message, before a task is
+  registered, uses the captured message and says so instead of refusing. A request registered by
+  triage still cannot be replaced (FR-34).
+
 ## 2.4.1 - 2026-12-02
 
 ### Changed
