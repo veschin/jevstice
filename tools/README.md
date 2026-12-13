@@ -9,6 +9,18 @@ Both use the production judge and real OMP where indicated. Missing credentials,
 services and refusals are recorded as observed failures; they are never converted into skipped or
 passing results, and no run retries unchanged material to obtain a favorable answer.
 
+## 2.5.0 verification
+
+On the isolated `69fdfd2` source archive with OMP 19.6.0:
+
+- `bun run typecheck` passed. Deep Code Guard reported no findings in 14 files.
+- `JEV_TEST_NATIVE_BASELINE=1 bun test`: 1,121 passed, 0 failed, 2 TODOs.
+  This includes native OMP checks with deterministic fixtures.
+- `bun tools/live-smoke.ts direct --scenario diagnostics` passed. Negative verdicts and
+  outages remained distinguishable while work continued.
+
+These checks do not measure production token usage or prefix cache hits.
+
 ## 2.4.1 verification
 
 The final isolated candidate passed typecheck, deep Code Guard, and the full test

@@ -1,5 +1,13 @@
 # Jevstice handoff
 
+## Jevstice 2.5.0 - 2026-12-13
+
+The isolated source archive at `69fdfd2` includes PR #4 and the integration fixes.
+`bun run typecheck`, `bun tools/live-smoke.ts direct --scenario diagnostics` and
+`JEV_TEST_NATIVE_BASELINE=1 bun test` passed (1,121 passed, 0 failed, 2 TODOs).
+The full run includes native OMP fixtures, not a live provider benchmark.
+See [verification](tools/README.md#250-verification).
+
 ## Jevstice 2.4.1 release candidate
 
 The isolated release candidate contains the patch at
