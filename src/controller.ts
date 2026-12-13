@@ -173,7 +173,7 @@ const LEAN_GUIDANCE = [
 	"Jevstice is advisory. Follow the host tool inventory. For a command, run `<tool> --help` in bash and submit it alone as `<tool> -j '<JSON>'`, without a PTY. For a directly listed tool, pass the JSON arguments directly.",
 	"First call jev_requirements (jev_requirements --help for command syntax) with items: one {text, source} per behavior, using a short exact owner quote. Omit request to use the captured owner text. After implementation and verification, call jev_acceptance with {\"aspect\":\"outcome\"}. It uses recorded code and execution. Fix proven defects; recheck only with new evidence for a named gap.",
 	"When a plan is registered, outcome reviews each task independently and runs an integrated review only after every task passes. Improve weak task wording without asking for routine owner evaluation. Consider evidence-backed cuts separately from acceptance.",
-	"Use other Jev tools only for a separate concrete decision or at the owner's request. For an external deliverable, use jev_anti_slop.",
+	"Use other Jev tools only for a separate concrete decision or at the owner's request. For research or fact verification, use jev_fact_check. For an external deliverable, use jev_anti_slop.",
 ].join("\n");
 
 /**
@@ -1122,7 +1122,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 					const prompt = input?.["prompt"];
 					if (typeof prompt === "string") {
 						if (prompt === FACT_CHECK_GUIDANCE && researchTurns.get(state)?.continued) {
-							return { systemPrompt: [...existing, FACT_CHECK_GUIDANCE] };
+							return { systemPrompt: [...existing, LEAN_GUIDANCE] };
 						}
 						const id = sessionIdOf(ctx);
 						if (input?.["reason"] === "prompt" && !ownerInputPending.delete(id) && lastHostPrompt.get(id) !== prompt) captureOwner(ctx, prompt, "prompt");
@@ -1150,10 +1150,9 @@ export function createJevController(deps: ControllerDeps): JevController {
 					}
 				}
 				const obligations = obligationsGuidance(state);
-				// Keep LEAN_GUIDANCE stable across quiet/judged turns to preserve LLM KV prefix cache.
-				return { systemPrompt: [...existing, LEAN_GUIDANCE,
-					...(researchTurns.get(state)?.required ? [FACT_CHECK_GUIDANCE] : []),
-					...(obligations === undefined ? [] : [obligations])] };
+				// Keep systemPrompt invariant across quiet/judged/research turns to preserve LLM KV prefix cache;
+				// obligationsGuidance changes only when approved requirements or plan steps change.
+				return { systemPrompt: [...existing, LEAN_GUIDANCE, ...(obligations === undefined ? [] : [obligations])] };
 			});
 			const supersedeBashEvidence = (session: string, state: JevState, command: string): void => {
 				observedEvidence.get(state)?.spills?.delete(command);

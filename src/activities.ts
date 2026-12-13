@@ -2509,11 +2509,10 @@ async function reviewPlannedWork(
 	const stale = (problem?: string) => problem === undefined
 		? unusable("the plan or work observations changed during review", "stale")
 		: unusable(problem, "stale", "inspect the current plan artifact and re-review changed sections only if the diagnostic is still needed");
-	const tasks = [];
-	const lines: string[] = [];
-	for (const topic of topics) {
-		if (!isCurrent()) return stale();
-		const answer = await askJudge(deps, state, { ...context, check: "plan_task", task: topic }, [
+	if (!isCurrent()) return stale();
+	const topicAnswers = await Promise.all(topics.map(async topic => ({
+		topic,
+		answer: await askJudge(deps, state, { ...context, check: "plan_task", task: topic }, [
 			{
 				name: "task_definition", mode: "choice",
 				instructions: "Review the task wording in task.section, independently of any completed work. Does it specify a concrete result and a verifiable check without routine owner approval? Do not invent details missing from the task. The separate requirement explains its purpose; it does not prove the task says how to check it.",
@@ -2534,8 +2533,12 @@ async function reviewPlannedWork(
 				options: basisChoices,
 			}]),
 			...cleanupQuestions(code),
-		], false);
-		if (!isCurrent()) return stale();
+		], false),
+	})));
+	if (!isCurrent()) return stale();
+	const tasks = [];
+	const lines: string[] = [];
+	for (const { topic, answer } of topicAnswers) {
 		if (!answer.ok && answer.kind === "stale") return stale(answer.problem);
 		if (!answer.ok) {
 			const status = failureStatus(answer);
@@ -3795,8 +3798,10 @@ export async function antiSlop(deps: ActivityDeps, state: JevState, params: unkn
 		if (fatal !== undefined) break;
 	}
 	if (fatal !== undefined) return unusable(fatal);
-	const localized = await localizeEditorialFindings(deps, state, input, findings);
-	if (localized?.ok === false && localized.kind === "stale") return judgeFailure(localized);
+	if (uncertain.length === 0) {
+		const localized = await localizeEditorialFindings(deps, state, input, findings);
+		if (localized?.ok === false && localized.kind === "stale") return judgeFailure(localized);
+	}
 	const clipQuote = (quote: string | undefined): string =>
 		quote === undefined ? "undefined" : JSON.stringify(quote.length <= 300 ? quote : `${quote.slice(0, 300)}…`);
 	const findingLines = findings.map(finding =>

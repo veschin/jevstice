@@ -62,6 +62,10 @@ export interface FactSource {
 	whole?: boolean;
 }
 
+const normalizeSpaces = (value: string): string => value.normalize("NFC").replace(/\s+/g, " ").trim();
+const containsNormalized = (haystack: string, needle: string): boolean =>
+	haystack.includes(needle) || normalizeSpaces(haystack).includes(normalizeSpaces(needle));
+
 const nonempty = (value: unknown, max: number): value is string =>
 	typeof value === "string" && value.length <= max && value.trim().length > 0;
 
@@ -90,8 +94,8 @@ export const factCheck = async (
 		const refs = claim?.["evidence"];
 		// The quote is the caller's verbatim fragment, or the statement itself when that is the
 		// fragment: asking the model to copy text it already submitted only produces refusals.
-		const quote = nonempty(submitted, POLICY.maxQuoteChars) && artifact.includes(submitted) ? submitted
-			: (nonempty(statement, POLICY.maxQuoteChars) && artifact.includes(statement) ? statement : undefined);
+		const quote = nonempty(submitted, POLICY.maxQuoteChars) && containsNormalized(artifact, submitted) ? submitted
+			: (nonempty(statement, POLICY.maxQuoteChars) && containsNormalized(artifact, statement) ? statement : undefined);
 		if (quote === undefined) return invalid(`claim ${index + 1} needs a quote that occurs verbatim in the artifact; submit the exact fragment, or a statement that is itself verbatim.`);
 		if (!nonempty(statement, POLICY.maxQuoteChars) || !Array.isArray(refs) || refs.length > 8 || unique.has(statement)) {
 			return invalid(`claim ${index + 1} needs a self-contained statement distinct from the other claims, and at most eight source excerpts.`);
@@ -109,7 +113,7 @@ export const factCheck = async (
 			let entry = sameQuoteEvidence.get(key);
 			if (entry === undefined) {
 				const source = locator === "owner" ? { kind: "owner text" as const, text: objective } : observed(locator);
-				entry = { source: locator, quote: excerpt, verified: source?.text.includes(excerpt) === true, kind: source?.kind ?? "unobserved" };
+				entry = { source: locator, quote: excerpt, verified: source !== undefined && containsNormalized(source.text, excerpt), kind: source?.kind ?? "unobserved" };
 				sameQuoteEvidence.set(key, entry);
 			}
 			evidence.push(entry);

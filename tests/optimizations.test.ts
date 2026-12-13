@@ -5,6 +5,7 @@ import { antiSlop, planReview, triage } from "../src/activities.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { createContextArchive } from "../src/context.js";
 import { createJevController } from "../src/controller.js";
+import { createDiagnosticResults } from "../src/diagnosticResults.js";
 import { isConsequentialMutation, isNonMutatingCommand } from "../src/gates.js";
 import { createToolCatalog } from "../src/guidance.js";
 import { freshState, registerTask } from "../src/state.js";
@@ -17,8 +18,8 @@ describe("OMP + DeepSeek optimizations", () => {
 		const catalog = createToolCatalog(fakeZod());
 		const antiSlopEntry = catalog.find(entry => entry.name === "jev_anti_slop")!;
 		const totalChars = catalog.reduce((sum, entry) => sum + entry.description.length, 0);
-		expect(antiSlopEntry.description.length).toBeLessThan(1200);
-		expect(totalChars).toBeLessThan(15000);
+		expect(antiSlopEntry.description.length).toBeLessThan(600);
+		expect(totalChars).toBeLessThan(4500);
 	});
 
 	test("before_agent_start keeps systemPrompt stable across quiet and judged turns for KV cache", async () => {
@@ -27,10 +28,13 @@ describe("OMP + DeepSeek optimizations", () => {
 		const ctx = fakeCtx();
 		const [quiet] = await pi.emit("before_agent_start", { reason: "prompt", prompt: "Explain parser.ts", systemPrompt: ["Host"] }, ctx);
 		const [judged] = await pi.emit("before_agent_start", { reason: "prompt", prompt: "Fix parser.ts", systemPrompt: ["Host"] }, ctx);
+		const [research] = await pi.emit("before_agent_start", { reason: "prompt", prompt: "Fact-check this report against sources", systemPrompt: ["Host"] }, ctx);
 		expect(quiet).toEqual(judged);
+		expect(judged).toEqual(research);
 		const prompt = (judged as { systemPrompt: string[] }).systemPrompt.join("\n");
 		expect(prompt).toContain("jev_requirements");
 		expect(prompt).toContain("jev_acceptance");
+		expect(prompt).toContain("jev_fact_check");
 	});
 
 	test("gates.ts allows safe null/fd redirects and read-only fd while keeping real writes consequential", () => {
@@ -187,5 +191,20 @@ describe("OMP + DeepSeek optimizations", () => {
 		);
 		expect(outcome.ok).toBe(false);
 		expect(judge.calls.length).toBe(0);
+	});
+
+	test("diagnosticResults caps stored rows at 100 and normalizes non-whole excerpts", () => {
+		const journal = createDiagnosticResults();
+		const scope = { objective: "obj", sources: new Map([["doc.md", { kind: "local material" as const, text: "Alpha   Beta\nGamma", whole: true }]]) };
+		const binding = { scope, objective: "obj", revision: 1 };
+		const tx = journal.begin(binding);
+		expect(tx.verify("doc.md", "Alpha Beta Gamma", false)).toBe(true);
+		expect(tx.verify("doc.md", "Alpha Beta Gamma", true)).toBe(false);
+		expect(tx.verify("doc.md", "Alpha   Beta\nGamma", true)).toBe(true);
+		for (let i = 0; i < 120; i += 1) {
+			journal.begin(binding).record("jev_consult", `s${i}`, { q: i }, { ok: true, text: "ok", details: {} });
+		}
+		expect(journal.read("result-1", binding)).toBeUndefined();
+		expect(journal.read("result-120", binding)).toBeDefined();
 	});
 });

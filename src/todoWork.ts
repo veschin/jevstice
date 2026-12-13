@@ -353,8 +353,8 @@ const review = async (judge: Judge, project: Project, analysis: Analysis, source
 			}));
 		}
 		add(choice(`dependencies_${index}`, `${subject}, compare its real prerequisite outputs against the proposed graph. A topic overlap, ordering preference, or transitive edge is not a direct need.`, edges));
-		const peers = Object.fromEntries(reviewable.flatMap((peer, other) => other < index ? [[`task_${other}`, `Task ${JSON.stringify(peer.id)} already delivers the same required outcome or independently checks the same wrong result; this is a duplicate, not merely related.`]] : []));
-		if (index > 0) add(choice(`duplicate_${index}`, `${subject}, compare its result AND what wrong behavior its check detects against the earlier tasks. Do not mark distinct outcomes that share a test harness, procedure, or topic as duplicates. Select the exact duplicate task only where no independent result/check is lost.`, {
+		const peers = Object.fromEntries(reviewable.flatMap((peer, other) => other < index ? [[`task_${other}`, `Duplicate of task ${JSON.stringify(peer.id)}.`]] : []));
+		if (index > 0) add(choice(`duplicate_${index}`, `${subject}, compare its result AND what wrong behavior its check detects against the earlier tasks. Do not mark distinct outcomes that share a test harness, procedure, or topic as duplicates. Select the exact earlier task only if it already delivers the same required outcome or independently checks the same wrong result so no independent result/check is lost.`, {
 			distinct: "No earlier task duplicates this task outcome or check.", unclear: "The comparison is not settled.", ...peers,
 		}));
 	}

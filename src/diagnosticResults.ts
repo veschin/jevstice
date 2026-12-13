@@ -70,11 +70,23 @@ interface DiagnosticResult {
 	result: ToolOutcome;
 }
 
-const digestOf = (source: FactSource | undefined): string => source === undefined
-	? "absent" : sha256(`${source.kind}\0${source.whole === true ? "whole" : "excerpt"}\0${source.text}`);
+const digestCache = new WeakMap<FactSource, string>();
+const digestOf = (source: FactSource | undefined): string => {
+	if (source === undefined) return "absent";
+	let digest = digestCache.get(source);
+	if (digest === undefined) {
+		digest = sha256(`${source.kind}\0${source.whole === true ? "whole" : "excerpt"}\0${source.text}`);
+		digestCache.set(source, digest);
+	}
+	return digest;
+};
+const normalizeSpaces = (value: string): string => value.normalize("NFC").replace(/\s+/g, " ").trim();
+const MAX_DIAGNOSTIC_RESULTS = 100;
 
 export function createDiagnosticResults(): DiagnosticResults {
 	const rows: DiagnosticResult[] = [];
+	const byId = new Map<string, DiagnosticResult>();
+	let nextId = 1;
 	const sameScope = (row: DiagnosticResult, binding: DiagnosticBinding): boolean =>
 		row.binding.scope === binding.scope && row.binding.objective === binding.objective;
 	const sourcesCurrent = (row: DiagnosticResult, binding: DiagnosticBinding): boolean => {
@@ -94,7 +106,7 @@ export function createDiagnosticResults(): DiagnosticResults {
 			: row.tool !== "jev_fact_check" && row.binding.revision !== binding.revision) return false;
 		if (!sourcesCurrent(row, binding)) return false;
 		return row.prior.every(id => {
-			const input = rows.find(candidate => candidate.id === id);
+			const input = byId.get(id);
 			// Issue understanding and development are baselines, not proof of later implementation.
 			if (input && row.tool === "jev_issue" && input.tool === row.tool && row.subject === input.subject) return sameScope(input, binding);
 			return input !== undefined && current(input, binding);
@@ -127,7 +139,9 @@ export function createDiagnosticResults(): DiagnosticResults {
 			};
 			const verify: VerifyObserved = (source, quote, whole) => {
 				const observed = observe(source);
-				return observed !== undefined && (whole ? observed.whole === true && observed.text === quote : observed.text.includes(quote));
+				if (observed === undefined) return false;
+				if (whole) return observed.whole === true && observed.text === quote;
+				return observed.text.includes(quote) || normalizeSpaces(observed.text).includes(normalizeSpaces(quote));
 			};
 			const priorFact = (artifact: string, claim: string): PriorFact | undefined => {
 				const subject = sha256(artifact);
@@ -154,7 +168,7 @@ export function createDiagnosticResults(): DiagnosticResults {
 					return row === undefined ? undefined : { id: row.id, result: row.result };
 				},
 				issueBaseline(id, phase, subject) {
-					const row = rows.find(candidate => candidate.id === id);
+					const row = byId.get(id);
 					if (!row || row.tool !== "jev_issue" || row.subject !== subject || asRecord(row.input)?.["phase"] !== phase ||
 						!sameScope(row, binding) || (phase === "understand" && !sourcesCurrent(row, binding))) return undefined;
 					const details = row.result.details;
@@ -177,8 +191,14 @@ export function createDiagnosticResults(): DiagnosticResults {
 				stillCurrent: (active: DiagnosticBinding): boolean => binding.scope === active.scope && binding.objective === active.objective &&
 					binding.revision === active.revision && [...sources].every(([source, digest]) => digestOf(active.scope?.sources.get(source)) === digest),
 				record(tool: string, subject: string, input: unknown, result: ToolOutcome, active = binding): string {
-					const id = `result-${rows.length + 1}`;
-					rows.push({ id, tool, subject, binding: active, sources, prior: [...prior], input, result });
+					const id = `result-${nextId++}`;
+					const entry: DiagnosticResult = { id, tool, subject, binding: active, sources, prior: [...prior], input, result };
+					rows.push(entry);
+					byId.set(id, entry);
+					if (rows.length > MAX_DIAGNOSTIC_RESULTS) {
+						const evicted = rows.shift();
+						if (evicted !== undefined) byId.delete(evicted.id);
+					}
 					return id;
 				},
 			};
@@ -200,7 +220,7 @@ export function createDiagnosticResults(): DiagnosticResults {
 			return [...latest.values()];
 		},
 		read(id: string, binding: DiagnosticBinding) {
-			const row = rows.find(entry => entry.id === id);
+			const row = byId.get(id);
 			return row === undefined ? undefined : { ...summary(row, binding), input: row.input, result: row.result };
 		},
 	};
