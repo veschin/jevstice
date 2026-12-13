@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createJevController } from "../src/controller.js";
 import { answeringJudge, boundaryConfig, fakeArtifacts, fakeCtx, fakePi, fakeZod, stopEvent, toolDetails, toolResultEvent, until, type FakePi } from "./helpers.js";
 import type { Judge } from "../src/judge.js";
@@ -195,6 +195,22 @@ describe("ordinary background effects", () => {
 		const state = await inspect(pi, ctx);
 		expect(state["revision"]).toBe(1);
 		expect(state["pendingEffects"]).toEqual([{ jobId: "bg-report", tool: "bash" }]);
+	});
+
+	test("acceptance cannot forget an active job after ten minutes or discard its late write", async () => {
+		const { pi, ctx } = harness();
+		await pi.emit("tool_result", launch("slow-report"), ctx);
+		const later = Date.now() + 601_000;
+		const clock = spyOn(Date, "now").mockReturnValue(later);
+		try {
+			const attempt = await pi.callTool("jev_acceptance", { aspect: "outcome" }, ctx);
+			expect(toolDetails(attempt)["prerequisite"]).toBe(true);
+			expect((await inspect(pi, ctx))["pendingEffects"]).toEqual([{ jobId: "slow-report", tool: "bash" }]);
+			await pi.emit("context", { messages: [completed("slow-report")] }, ctx);
+			expect(await inspect(pi, ctx)).toMatchObject({ revision: 2, pendingEffects: [] });
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	test("only a matching terminal job settles the original effect and advances evidence once", async () => {

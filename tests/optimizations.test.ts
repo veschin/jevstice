@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { antiSlop, planReview, triage } from "../src/activities.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
@@ -10,7 +10,7 @@ import { factCheck } from "../src/factCheck.js";
 import { isConsequentialMutation, isNonMutatingCommand } from "../src/gates.js";
 import { createToolCatalog } from "../src/guidance.js";
 import { freshState, registerTask } from "../src/state.js";
-import { answeringJudge, fakeArtifacts, fakeCtx, fakePi, fakeZod, toolResultEvent } from "./helpers.js";
+import { answeringJudge, fakeArtifacts, fakeCtx, fakePi, fakeZod, toolDetails } from "./helpers.js";
 
 const config = () => DEFAULT_CONFIG;
 
@@ -43,7 +43,7 @@ describe("OMP + DeepSeek optimizations", () => {
 			expect({ cmd, nonMutating: isNonMutatingCommand(cmd) }).toEqual({ cmd, nonMutating: true });
 			expect({ cmd, consequential: isConsequentialMutation("bash", { command: cmd }) }).toEqual({ cmd, consequential: false });
 		}
-		for (const cmd of ["git log > out.txt", "fd -x rm", "fd --exec=rm src"]) {
+		for (const cmd of ["git log > out.txt", "fd -x rm", "fd --exec=rm src", "fd -Hx touch", "fd -IX touch"]) {
 			expect({ cmd, consequential: isConsequentialMutation("bash", { command: cmd }) }).toEqual({ cmd, consequential: true });
 		}
 	});
@@ -57,35 +57,31 @@ describe("OMP + DeepSeek optimizations", () => {
 			await writeFile(join(dir, ".DS_Store"), "mac-finder-meta");
 			expect(archive.list().map(item => item.id)).toEqual([saved.id]);
 			expect(archive.list().map(item => item.content)).toEqual(["Fix bug"]);
-			await writeFile(join(dir, `${saved.id}.json`), JSON.stringify({ corrupted: true }));
+			const path = join(dir, `${saved.id}.json`);
+			const stamp = new Date("2026-01-01T00:00:00Z");
+			await utimes(path, stamp, stamp);
+			expect(archive.list()[0]?.content).toBe("Fix bug");
+			await writeFile(path, (await readFile(path, "utf8")).replace("Fix bug", "Not bug"));
+			await utimes(path, stamp, stamp);
 			expect(() => archive.list()).toThrow();
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});
 
-	test("read-only tools run concurrently without waiting on the session mutex", async () => {
-		const started: number[] = [];
-		const both = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const judge: Parameters<typeof createJevController>[0]["judge"] = async (_state, questions) => {
-			started.push(started.length + 1);
-			if (started.length === 2) both.resolve();
-			await release.promise;
-			return { ok: true, answers: questions.map(q => ({ name: q.name, mode: "noul" as const, probability: 0.95, confidence: 0.95 })) };
-		};
+	test("simultaneous identical consultations share a single judgment and receipt", async () => {
+		const judge = answeringJudge({ consult: { probability: 0.99 } });
 		const pi = fakePi();
-		createJevController({ judge, config: config(), zod: fakeZod() }).register(pi.api);
+		createJevController({ judge: judge.judge, config: config(), zod: fakeZod() }).register(pi.api);
 		const ctx = fakeCtx();
-		const call1 = pi.callTool("jev_consult", { mode: "boolean", question: "Q1?", context: "C1", trueMeaning: "y", falseMeaning: "n" }, ctx);
-		const call2 = pi.callTool("jev_consult", { mode: "boolean", question: "Q2?", context: "C2", trueMeaning: "y", falseMeaning: "n" }, ctx);
-		await Promise.race([
-			both.promise,
-			new Promise((_, reject) => setTimeout(() => reject(new Error("jev_consult calls were serialized")), 500)),
-		]);
-		release.resolve();
-		await Promise.all([call1, call2]);
-		expect(started.length).toBe(2);
+		const call = () => pi.callTool("jev_consult", {
+			mode: "boolean", question: "Is the token present?", context: "Token present.",
+			trueMeaning: "present", falseMeaning: "absent",
+		}, ctx);
+		const [first, second] = await Promise.all([call(), call()]);
+		expect(judge.calls).toHaveLength(1);
+		expect(toolDetails(first)["resultId"]).toBeDefined();
+		expect(toolDetails(second)["resultId"]).toBe(toolDetails(first)["resultId"]);
 	});
 
 	test("jev_plan_review phase=detail supports batch topics[] in one judge call", async () => {
@@ -115,21 +111,32 @@ describe("OMP + DeepSeek optimizations", () => {
 		});
 		expect(outline.ok).toBe(true);
 		const callsBefore = judge.calls.length;
-		const batch = await planReview(deps, state, {
-			phase: "detail",
-			plan: "local://plan.md",
-			topics: [
-				{ id: "s1", section: "Step 1", paths: ["src/a.ts"], requirement: req1 },
-				{ id: "s2", section: "Step 2", paths: ["src/b.ts"], requirement: req2 },
-			],
-			evidence: ev,
-		});
+		const topics = [
+			{ id: "s1", section: "Step 1", paths: ["src/a.ts"], requirement: req1 },
+			{ id: "s2", section: "Step 2", paths: ["src/b.ts"], requirement: req2 },
+		];
+		const input = { phase: "detail", plan: "local://plan.md", topics, evidence: ev };
+		expect((await planReview(deps, state, { ...input, topic: topics[0] })).ok).toBe(false);
+		expect((await planReview(deps, state, { ...input, topics: [topics[0], { ...topics[1], section: "Step 1" }] })).ok).toBe(false);
+		expect(judge.calls).toHaveLength(callsBefore);
+		const batch = await planReview(deps, state, input);
 		expect(batch.ok).toBe(true);
 		expect(judge.calls.length - callsBefore).toBe(1);
 		expect(state.planDraft?.details.map(d => d.id)).toEqual(["s1", "s2"]);
+		const revision = { ...input, topics: topics.map(topic => ({ ...topic, paths: ["src/new.ts"] })) };
+		const partial = answeringJudge({
+			detail_1: { label: "ready", confidence: 0.95 },
+			detail_2: { label: "missing_check", confidence: 0.95 },
+		});
+		const result = await planReview({ ...deps, judge: partial.judge }, state, revision);
+		expect(result.details).toMatchObject({ approvedSteps: ["s1"], rejectedSteps: [{ id: "s2" }] });
+		expect(state.planDraft?.details.map(d => d.id)).toEqual(["s1"]);
+		expect((await planReview(deps, state, revision)).ok).toBe(true);
+		expect(judge.calls.at(-1)?.questions).toHaveLength(1);
+		expect(state.planDraft?.details.map(d => d.id)).toEqual(["s1", "s2"]);
 	});
 
-	test("jev_anti_slop normalizes whitespace in claims, emits protocol once, and clips long quotes in text", async () => {
+	test("jev_anti_slop requires exact claims, emits protocol once, and clips only displayed quotes", async () => {
 		const state = freshState();
 		state.request = { text: "Draft memo", weight: "judged" };
 		registerTask(state, "Draft memo", true);
@@ -168,14 +175,16 @@ describe("OMP + DeepSeek optimizations", () => {
 				},
 			],
 		};
-		const first = await antiSlop(deps, state, baseSubmission);
+		expect((await antiSlop(deps, state, baseSubmission)).ok).toBe(false);
+		const exact = { ...baseSubmission, artifact: longPara.replace("Revenue   grew", "Revenue grew") };
+		const first = await antiSlop(deps, state, exact);
 		expect(first.ok).toBe(true);
 		expect(first.text).toContain("Editing protocol (en):");
 		const firstFindings = (first.details?.["findings"] as Array<{ quote?: string }>) ?? [];
-		expect(firstFindings[0]?.quote).toBe(longPara.trim());
+		expect(firstFindings[0]?.quote).toBe(exact.artifact.trim());
 		expect(first.text).toContain("…\"");
 
-		const second = await antiSlop(deps, state, { ...baseSubmission, artifact: `${longPara} Updated.` });
+		const second = await antiSlop(deps, state, { ...exact, artifact: `${exact.artifact} Updated.` });
 		expect(second.ok).toBe(true);
 		expect(second.text).toContain("already provided earlier in this session");
 		expect(second.text.length).toBeLessThan(first.text.length);
@@ -194,22 +203,23 @@ describe("OMP + DeepSeek optimizations", () => {
 		expect(judge.calls.length).toBe(0);
 	});
 
-	test("diagnosticResults caps stored rows at 100 and normalizes non-whole excerpts", () => {
+	test("later diagnostics preserve linked receipts and exact excerpts", () => {
 		const journal = createDiagnosticResults();
 		const scope = { objective: "obj", sources: new Map([["doc.md", { kind: "local material" as const, text: "Alpha   Beta\nGamma", whole: true }]]) };
 		const binding = { scope, objective: "obj", revision: 1 };
 		const tx = journal.begin(binding);
-		expect(tx.verify("doc.md", "Alpha Beta Gamma", false)).toBe(true);
+		expect(tx.verify("doc.md", "Alpha Beta Gamma", false)).toBe(false);
+		expect(tx.verify("doc.md", "Beta\nGamma", false)).toBe(true);
 		expect(tx.verify("doc.md", "Alpha Beta Gamma", true)).toBe(false);
 		expect(tx.verify("doc.md", "Alpha   Beta\nGamma", true)).toBe(true);
 		for (let i = 0; i < 120; i += 1) {
 			journal.begin(binding).record("jev_consult", `s${i}`, { q: i }, { ok: true, text: "ok", details: {} });
 		}
-		expect(journal.read("result-1", binding)).toBeUndefined();
+		expect(journal.read("result-1", binding)?.applicability).toBe("current");
 		expect(journal.read("result-120", binding)).toBeDefined();
 	});
 
-	test("factCheck accepts omitted quote when statement matches artifact with normalized whitespace", async () => {
+	test("factCheck does not turn a different JSON string into verified evidence", async () => {
 		const judge = answeringJudge({
 			coverage: { label: "complete", confidence: 0.95 },
 			objective: { label: "answered", confidence: 0.95 },
@@ -221,13 +231,13 @@ describe("OMP + DeepSeek optimizations", () => {
 			judge.judge,
 			freshState(),
 			{
-				artifact: "Latency   dropped\nby 40%.",
-				claims: [{ statement: "Latency dropped by 40%.", evidence: [{ source: "bench.log", quote: "latency -40%" }] }],
+				artifact: "The output is A B.",
+				claims: [{ statement: "The output is A B.", evidence: [{ source: "example.json", quote: '"output":"A B"' }] }],
 			},
-			"Verify latency",
-			locator => locator === "bench.log" ? { kind: "local material", text: "Result: latency   -40%" } : undefined,
+			"Verify exact output",
+			locator => locator === "example.json" ? { kind: "local material", text: '{"output":"A  B"}' } : undefined,
 		);
-		expect(outcome.ok).toBe(true);
-		expect(judge.calls.length).toBe(1);
+		expect(outcome.details?.["claims"]).toMatchObject([{ evidence: [{ verified: false }] }]);
+		expect(judge.calls[0]?.state).toMatchObject({ claims: [{ evidence: [] }] });
 	});
 });

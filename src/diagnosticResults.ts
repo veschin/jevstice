@@ -80,13 +80,10 @@ const digestOf = (source: FactSource | undefined): string => {
 	}
 	return digest;
 };
-const normalizeSpaces = (value: string): string => value.normalize("NFC").replace(/\s+/g, " ").trim();
-const MAX_DIAGNOSTIC_RESULTS = 100;
 
 export function createDiagnosticResults(): DiagnosticResults {
 	const rows: DiagnosticResult[] = [];
 	const byId = new Map<string, DiagnosticResult>();
-	let nextId = 1;
 	const sameScope = (row: DiagnosticResult, binding: DiagnosticBinding): boolean =>
 		row.binding.scope === binding.scope && row.binding.objective === binding.objective;
 	const sourcesCurrent = (row: DiagnosticResult, binding: DiagnosticBinding): boolean => {
@@ -141,7 +138,7 @@ export function createDiagnosticResults(): DiagnosticResults {
 				const observed = observe(source);
 				if (observed === undefined) return false;
 				if (whole) return observed.whole === true && observed.text === quote;
-				return observed.text.includes(quote) || normalizeSpaces(observed.text).includes(normalizeSpaces(quote));
+				return observed.text.includes(quote);
 			};
 			const priorFact = (artifact: string, claim: string): PriorFact | undefined => {
 				const subject = sha256(artifact);
@@ -191,14 +188,10 @@ export function createDiagnosticResults(): DiagnosticResults {
 				stillCurrent: (active: DiagnosticBinding): boolean => binding.scope === active.scope && binding.objective === active.objective &&
 					binding.revision === active.revision && [...sources].every(([source, digest]) => digestOf(active.scope?.sources.get(source)) === digest),
 				record(tool: string, subject: string, input: unknown, result: ToolOutcome, active = binding): string {
-					const id = `result-${nextId++}`;
+					const id = `result-${rows.length + 1}`;
 					const entry: DiagnosticResult = { id, tool, subject, binding: active, sources, prior: [...prior], input, result };
 					rows.push(entry);
 					byId.set(id, entry);
-					if (rows.length > MAX_DIAGNOSTIC_RESULTS) {
-						const evicted = rows.shift();
-						if (evicted !== undefined) byId.delete(evicted.id);
-					}
 					return id;
 				},
 			};

@@ -237,7 +237,9 @@ const sourceId = (id: unknown): string => {
 	return id;
 };
 
-const readRecord = (dir: string, id: unknown): { record: StoredRecord; bytes: string } => {
+type VerifiedRecord = { record: StoredRecord; bytes: string };
+
+const readRecord = (dir: string, id: unknown, cached?: VerifiedRecord): VerifiedRecord => {
 	const key = sourceId(id);
 	const path = join(dir, `${key}${RECORD_SUFFIX}`);
 	const stat = lstatOrNull(path);
@@ -250,6 +252,7 @@ const readRecord = (dir: string, id: unknown): { record: StoredRecord; bytes: st
 	} catch (error) {
 		return failWith("read", path, error);
 	}
+	if (cached?.bytes === bytes) return cached;
 	return { record: verifyRecord(parseRecord(bytes, key), key), bytes };
 };
 
@@ -318,8 +321,8 @@ const compareIds = (left: StoredRecord, right: StoredRecord): number => (left.id
 /** Create the archive rooted at `cwd`; all operations are synchronous and fail with an explicit Error. */
 export const createContextArchive = (cwd: string): ContextArchive => {
 	const root = resolve(cwd);
-	// Cache verified immutable records by file stat (ino/size/mtimeMs) to avoid O(N) re-reads + double SHA-256 on every prompt.
-	const recordCache = new Map<string, { ino: number; size: number; mtimeMs: number; record: StoredRecord }>();
+	// Only identical bytes can reuse verification. A timestamp is not an integrity check.
+	const recordCache = new Map<string, VerifiedRecord>();
 	const put = (input: Omit<ContextSource, "id" | "digest">): ContextSource => {
 		const record = buildRecord(input);
 		const dir = resolveArchive(root, true);
@@ -334,14 +337,7 @@ export const createContextArchive = (cwd: string): ContextArchive => {
 			if (existing.bytes !== bytes) fail(`record ${record.id} already exists with different bytes`);
 			return toSource(existing.record);
 		}
-		try {
-			const stat = lstatSync(path);
-			if (stat.isFile() && !stat.isSymbolicLink()) {
-				recordCache.set(path, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, record });
-			}
-		} catch {
-			// Fall back to reading from disk on next list().
-		}
+		recordCache.set(record.id, { record, bytes });
 		return toSource(record);
 	};
 	const list = (): ContextSource[] => {
@@ -356,29 +352,9 @@ export const createContextArchive = (cwd: string): ContextArchive => {
 			if (name === ".DS_Store") continue;
 			if (!name.endsWith(RECORD_SUFFIX)) fail(`archive entry ${JSON.stringify(name)} is not a context record: expected <64 lowercase hex>${RECORD_SUFFIX}`);
 			const id = name.slice(0, -RECORD_SUFFIX.length);
-			const path = join(dir, name);
-			seen.add(path);
-			const cached = recordCache.get(path);
-			if (cached !== undefined) {
-				try {
-					const stat = lstatSync(path);
-					if (stat.isFile() && !stat.isSymbolicLink() && stat.ino === cached.ino && stat.size === cached.size && stat.mtimeMs === cached.mtimeMs) {
-						records.push(cached.record);
-						continue;
-					}
-				} catch {
-					// Fall through to full verified read.
-				}
-			}
-			const loaded = readRecord(dir, id);
-			try {
-				const stat = lstatSync(path);
-				if (stat.isFile() && !stat.isSymbolicLink()) {
-					recordCache.set(path, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, record: loaded.record });
-				}
-			} catch {
-				// Ignore stat failure after verified read.
-			}
+			seen.add(id);
+			const loaded = readRecord(dir, id, recordCache.get(id));
+			recordCache.set(id, loaded);
 			records.push(loaded.record);
 		}
 		for (const key of recordCache.keys()) if (!seen.has(key)) recordCache.delete(key);
@@ -388,7 +364,7 @@ export const createContextArchive = (cwd: string): ContextArchive => {
 		const key = sourceId(id);
 		const dir = resolveArchive(root, false);
 		if (dir === null) fail(`record ${key} is not in the archive`);
-		return toSource(readRecord(dir, key).record);
+		return toSource(readRecord(dir, key, recordCache.get(key)).record);
 	};
 	return { put, list, read };
 };

@@ -1,9 +1,7 @@
 /**
  * The bilingual editing protocol attached to the anti-slop review.
  *
- * A protocol is an ordered editing procedure plus exactly four built-in checks. The guidance text
- * for the registered tool is rendered from these same objects, so the instructions a model reads
- * and the protocol used while judging cannot drift apart.
+ * The numbered steps returned with the first review and the built-in checks share one definition.
  */
 
 /** One ordered editing protocol for a supported artifact language. */
@@ -127,26 +125,3 @@ export function antiSlopProtocol(language: string): AntiSlopProtocol | undefined
 	if (tag[1] === "en") return ENGLISH;
 	return undefined;
 }
-
-function renderProtocol(protocol: AntiSlopProtocol): string {
-	const russian = protocol.language === "ru";
-	const title = russian ? "Протокол редактирования (русский)" : "Editing protocol (English)";
-	const stepsLabel = russian ? "Шаги (выполняйте по порядку)" : "Steps (run in order)";
-	const checksLabel = russian
-		? "Встроенные проверки (каждую оценивайте отдельно на каждом фрагменте прозы)"
-		: "Built-in checks (judge each independently on every prose fragment)";
-	const repairLabel = russian ? "Исправление" : "Repair";
-	const steps = protocol.steps.map((step, index) => `${index + 1}. ${step}`).join("\n");
-	const checks = protocol.checks
-		.map((check, index) => `${index + 1}. ${check.class}: ${check.rule}\n   ${repairLabel}: ${check.repair}`)
-		.join("\n");
-	return `${title}\n\n${stepsLabel}:\n${steps}\n\n${checksLabel}:\n${checks}`;
-}
-
-/** The bilingual protocol text appended to the registered `jev_anti_slop` description. */
-export const ANTI_SLOP_PROTOCOL_GUIDANCE = [
-	"Anti-slop editing protocol. Apply the protocol for the artifact's language; the built-in checks are additional to every custom rule.",
-	renderProtocol(RUSSIAN),
-	renderProtocol(ENGLISH),
-	"Use the tool only to review the exact text: it does not rewrite the text and does not prove facts. Facts remain subject to evidence. The review asks one independently judged boolean question named protocol_<1-based-fragment>_<1-based-check> per prose fragment and built-in check; true means a violation. The language field selects the protocol: ru, en, ru-RU, en-US, Russian, English, русский, русский язык, английский and английский язык are recognized; any other value selects none. The rules and claims fields remain required; rules may be empty only for a recognized Russian or English protocol, because the built-in checks apply, and claims may be empty only for text without assertions (neither facts nor hypotheses). Any other language needs explicit custom rules. Do not treat every non-ASCII character as decorative: preserve a symbol or accent that carries meaning in a name, quotation, citation or technical record. An unavailable or inconclusive answer is not a clean result.",
-].join("\n\n");

@@ -559,14 +559,6 @@ const PROVENANCE_RULE =
 
 const shownAntiSlopProtocols = new WeakMap<JevState, Set<string>>();
 
-function normalizeSpaces(value: string): string {
-	return value.normalize("NFC").replace(/\s+/g, " ").trim();
-}
-
-function containsNormalized(haystack: string, needle: string): boolean {
-	return haystack.includes(needle) || normalizeSpaces(haystack).includes(normalizeSpaces(needle));
-}
-
 /** The evaluated state: the rule lines, the registered task, trusted provenance and the material. */
 function material(
 	state: JevState,
@@ -1698,29 +1690,36 @@ async function reviewPlanOutline(
 	}
 	return {
 		ok: true,
-		text: `plan outline approved (${nextSteps.length} steps, coverage ${percent(coverage ?? 0)}). Next: review exactly one approved step in phase detail; Jev receives the full approved outline and the earlier accepted details.`,
+		text: `plan outline approved (${nextSteps.length} steps, coverage ${percent(coverage ?? 0)}). Next: review each approved step in phase detail using topic for one step or topics for disjoint sections.`,
 		details: { verdict: PLAN_SERVES, coverage, approvedSteps: nextSteps.map(step => step.id), phase: "detail" },
 	};
 }
 
-async function reviewPlanDetailBatch(
+async function reviewPlanDetail(
 	deps: ActivityDeps,
 	state: JevState,
-	plan: string,
-	rawTopics: unknown[],
+	record: Record<string, unknown>,
 	evidence: Evidence[],
 	context: PlanReviewContext,
 ): Promise<ToolOutcome> {
-	const draft = state.planDraft!;
-	if (rawTopics.length === 0) return refused("topics must contain at least one step detail");
-	const parsed = readTopics(rawTopics);
+	const draft = state.planDraft;
+	if (draft?.outlineApproved !== true) {
+		return prerequisite(
+			"Jev must approve the complete high-level outline before any step detail is reviewed",
+			"submit phase outline covering every approved requirement",
+		);
+	}
+	const plan = planArtifactUrl(record["plan"]);
+	if (plan === undefined) return refused("plan must name a single local:// session artifact");
+	const batch = record["topics"] !== undefined;
+	if (batch && record["topic"] !== undefined) return refused("submit either topic or topics, not both");
+	const parsed = readTopics(batch ? record["topics"] : [record["topic"]]);
 	if (!parsed.ok) return refused(parsed.problem);
 	if (parsed.topics.length > MAX_QUESTIONS) {
 		return refused(`plan detail batch needs ${parsed.topics.length} questions and a batch carries at most ${MAX_QUESTIONS}`);
 	}
 	const seenIds = new Set<string>();
 	for (const topic of parsed.topics) {
-		if (seenIds.has(topic.id)) return refused(`duplicate step id '${topic.id}' in topics batch`);
 		seenIds.add(topic.id);
 		const step = draft.steps.find(entry => entry.id === topic.id);
 		if (step === undefined || step.requirement !== topic.requirement) {
@@ -1770,16 +1769,18 @@ async function reviewPlanDetailBatch(
 		return {
 			ok: true,
 			text: `all ${resolved.length} submitted steps are already approved; continue with an unreviewed step or finalize the artifact.`,
-			details: { approvedSteps: resolved.map(entry => entry.topic.id), reusedApproval: true },
+			details: { ...(batch ? { approvedSteps: [...seenIds] } : { approvedStep: resolved[0]!.topic.id }), reusedApproval: true },
 		};
 	}
 
+	const first = pending[0]!;
+	const prior = draft.details.find(entry => entry.id === first.topic.id);
 	const pendingIds = new Set(pending.map(entry => entry.topic.id));
 	draft.details = draft.details.filter(entry => !pendingIds.has(entry.id));
 	invalidatePlan(state);
 
 	const questions: JudgeQuestion[] = pending.map(({ step }, index) => ({
-		name: `${DETAIL_QUESTION}_${index + 1}`,
+		name: batch ? `${DETAIL_QUESTION}_${index + 1}` : DETAIL_QUESTION,
 		mode: "choice",
 		instructions: `Assess only the detail for step "${step.id}" against "${step.requirement}". Select ready when it names a concrete operation and observable check and is consistent with approved context. Necessary implementation choices are allowed. Select a defect category only when established; otherwise select unclear. Do not reassess accepted steps or demand unrelated features.`,
 		options: {
@@ -1799,18 +1800,20 @@ async function reviewPlanDetailBatch(
 			approvedRequirements: context.requirements,
 			approvedOutline: draft.steps,
 			previouslyApprovedDetails: draft.details,
-			currentSteps: pending.map(({ step, topic }) => ({ outline: step, detail: topic })),
+			...(batch ? { currentSteps: pending.map(({ step, topic }) => ({ outline: step, detail: topic })) }
+				: { currentStep: { outline: first.step, detail: first.topic }, previouslyApprovedVersion: prior ?? null }),
 			planUrl: plan,
 			planArtifact: artifact,
 		},
 		withRequest(state.task?.request, evidence),
 	);
-	const boundary = `${PLAN_BOUNDARY}:detail:batch:${sha256(pending.map(entry => entry.topic.id).join(",")).slice(0, 12)}`;
+	const boundary = batch ? `${PLAN_BOUNDARY}:detail:batch:${sha256(JSON.stringify([...pendingIds])).slice(0, 12)}`
+		: `${PLAN_BOUNDARY}:detail:${sha256(first.topic.id).slice(0, 12)}`;
 	const call = await submitToJudge(deps, state, boundary, submitted, questions, {
 		context,
 		outline: draft.steps,
 		acceptedDetails: draft.details,
-		topics: pending.map(entry => entry.topic),
+		...(batch ? { topics: pending.map(entry => entry.topic) } : { topic: first.topic }),
 		artifact,
 		evidence,
 	});
@@ -1822,8 +1825,8 @@ async function reviewPlanDetailBatch(
 
 	const approved: string[] = [];
 	const rejected: Array<{ id: string; verdict: string; confidence: number; unclear: boolean }> = [];
-	pending.forEach(({ topic }, index) => {
-		const qName = `${DETAIL_QUESTION}_${index + 1}`;
+	for (const [index, { topic }] of pending.entries()) {
+		const qName = questions[index]!.name;
 		const answer = answerOf(call.outcome, qName);
 		const confidence = answer?.confidence ?? 0;
 		const verdict = answer?.label ?? "unclear";
@@ -1833,21 +1836,23 @@ async function reviewPlanDetailBatch(
 		} else {
 			rejected.push({ id: topic.id, verdict, confidence, unclear: confidence < POLICY.minConfidenceToApprove || verdict === "unclear" });
 		}
-	});
+	}
 	draft.details.sort((left, right) => draft.steps.findIndex(entry => entry.id === left.id) - draft.steps.findIndex(entry => entry.id === right.id));
 
 	if (rejected.length === 0) {
 		return {
 			ok: true,
 			text: `detail approved for ${approved.map(id => `'${id}'`).join(", ")}; ${draft.details.length} of ${draft.steps.length} steps are detailed. Next: ${draft.details.length === draft.steps.length ? "jev_plan_review phase finalize" : "jev_plan_review phase detail for remaining steps"}.`,
-			details: { verdict: PLAN_SERVES, steps: approved, approvedDetails: draft.details.map(entry => entry.id) },
+			details: { verdict: PLAN_SERVES, approvedDetails: draft.details.map(entry => entry.id),
+				...(batch ? { steps: approved } : { step: first.topic.id, confidence: answerOf(call.outcome, DETAIL_QUESTION)?.confidence }) },
 		};
 	}
 	recordRefusal(state, { boundary, digest: call.digest });
-	const summary = rejected.map(item => `'${item.id}': ${item.verdict} (${percent(item.confidence)})`).join("; ");
+	if (!batch) return rejectedDetail(first.topic, rejected[0]!, draft.details);
+	const summary = rejected.map(item => `'${item.id}': ${item.unclear ? "unclear" : item.verdict} (${percent(item.confidence)})`).join("; ");
 	return {
 		ok: true,
-		text: `detail batch partially settled (${approved.length} approved, ${rejected.length} not approved: ${summary}). Revise only the rejected steps; approved steps stand.`,
+		text: `Detail review: ${approved.length} approved, ${rejected.length} not approved: ${summary}. Approved steps stand. An unclear result does not establish a defect.`,
 		details: {
 			kind: rejected.every(item => item.unclear) ? "unclear" : "defect",
 			verdict: PLAN_REVISE,
@@ -1858,125 +1863,18 @@ async function reviewPlanDetailBatch(
 	};
 }
 
-async function reviewPlanDetail(
-	deps: ActivityDeps,
-	state: JevState,
-	record: Record<string, unknown>,
-	evidence: Evidence[],
-	context: PlanReviewContext,
-): Promise<ToolOutcome> {
-	const draft = state.planDraft;
-	if (draft?.outlineApproved !== true) {
-		return prerequisite(
-			"Jev must approve the complete high-level outline before any step detail is reviewed",
-			"submit phase outline covering every approved requirement",
-		);
-	}
-	const plan = planArtifactUrl(record["plan"]);
-	if (plan === undefined) return refused("plan must name a single local:// session artifact");
-	if (Array.isArray(record["topics"]) && record["topic"] === undefined) {
-		return reviewPlanDetailBatch(deps, state, plan, record["topics"], evidence, context);
-	}
-	const parsed = readTopics([record["topic"]]);
-	if (!parsed.ok) return refused(parsed.problem);
-	const supplied = parsed.topics[0];
-	if (supplied === undefined) return refused("topic is required");
-	const topic = { ...supplied };
-	const step = draft.steps.find(entry => entry.id === topic.id);
-	if (step === undefined || step.requirement !== topic.requirement) {
-		return refused("detail must name an approved outline step and repeat its exact requirement");
-	}
-	if (deps.readArtifact === undefined) {
-		return prerequisite("this host offers no way to read the plan artifact", "run this review where local:// artifacts can be read");
-	}
-	const artifact = await deps.readArtifact(plan);
-	if (artifact === null) {
-		return prerequisite(`the plan artifact ${plan} could not be read`, "write the plan artifact again, then resubmit this section");
-	}
-	if (artifact.length > POLICY.maxArtifactChars) return refused(`the plan artifact exceeds ${POLICY.maxArtifactChars} characters`);
-	const sections = planSections(artifact);
-	stalePlanDetails(state, sections);
-	const matches = sections.filter(section => section.title === topic.section || section.heading === topic.section || section.section === topic.section);
-	const selected = matches.length === 1 ? matches[0] : undefined;
-	if (selected === undefined) return refused(`section for '${topic.id}' must identify one complete, non-empty Markdown section by its unique heading or exact full text; substrings and ambiguous headings are not sections`);
-	if (draft.details.some(detail => detail.id !== topic.id && sections.some(section => section.section === detail.section && selected.start < section.end && section.start < selected.end))) {
-		return refused(`section for '${topic.id}' overlaps another approved step; use disjoint sections`);
-	}
-	topic.section = selected.section;
-	const prior = draft.details.find(entry => entry.id === topic.id);
-	if (
-		prior !== undefined &&
-		prior.id === topic.id &&
-		prior.section === topic.section &&
-		prior.requirement === topic.requirement &&
-		prior.paths.length === topic.paths.length &&
-		prior.paths.every((path, index) => path === topic.paths[index])
-	) {
-		return {
-			ok: true,
-			text: `step '${topic.id}' is already approved; continue with an unreviewed step or finalize the artifact.`,
-			details: { approvedStep: topic.id, reusedApproval: true },
-		};
-	}
-	draft.details = draft.details.filter(entry => entry.id !== topic.id);
-	invalidatePlan(state);
-	const submitted = material(
-		state,
-		{
-			phase: "detail",
-			originalRequest: state.task?.request,
-			approvedRequirements: context.requirements,
-			approvedOutline: draft.steps,
-			previouslyApprovedDetails: draft.details,
-			previouslyApprovedVersion: prior ?? null,
-			currentStep: { outline: step, detail: topic },
-			planUrl: plan,
-			planArtifact: artifact,
-		},
-		withRequest(state.task?.request, evidence),
-	);
-	const boundary = `${PLAN_BOUNDARY}:detail:${sha256(topic.id).slice(0, 12)}`;
-	const call = await submitToJudge(deps, state, boundary, submitted, [
-		{
-			name: DETAIL_QUESTION,
-			mode: "choice",
-			instructions: `Assess only the detail for step "${step.id}" against "${step.requirement}". Select ready when it names a concrete operation and observable check and is consistent with approved context. Necessary implementation choices are allowed. Select a defect category only when established; otherwise select unclear. Do not reassess accepted steps or demand unrelated features.`,
-			options: {
-				ready: "the step is executable and verifiable within the approved task",
-				missing_operation: "the step does not specify the operation needed for its requirement",
-				missing_check: "the step has no observable verification of its requirement",
-				scope_expansion: "the step adds a goal unrelated to or contradicting the approved task",
-				conflict: "the step contradicts an accepted decision",
-				unclear: "the evidence establishes neither readiness nor a specific defect",
-			},
-		},
-	], { context, outline: draft.steps, acceptedDetails: draft.details, topic, artifact, evidence });
-	if (!call.ok) return { ok: false, text: call.text, details: call.details };
-	if (!call.outcome.ok) return judgeFailure(call.outcome);
-	if (await deps.readArtifact(plan) !== artifact) {
-		return unusable("the plan artifact changed during detail judgment, so the answer no longer describes the submitted section",
-			"stale", "submit the call again with the current complete section if the review is still needed");
-	}
-	const answer = answerOf(call.outcome, DETAIL_QUESTION);
-	const confidence = answer?.confidence ?? 0;
-	const verdict = answer?.label ?? "unclear";
-	if (choseLabel(call.outcome, DETAIL_QUESTION, "ready")) {
-		draft.details.push(topic);
-		draft.details.sort((left, right) => draft.steps.findIndex(entry => entry.id === left.id) - draft.steps.findIndex(entry => entry.id === right.id));
-		return {
-			ok: true,
-			text: `detail approved for '${topic.id}' (${percent(confidence)}); ${draft.details.length} of ${draft.steps.length} steps are detailed. Next: ${draft.details.length === draft.steps.length ? "jev_plan_review phase finalize" : "jev_plan_review phase detail for an unreviewed step"}.`,
-			details: { verdict: PLAN_SERVES, step: topic.id, confidence, approvedDetails: draft.details.map(entry => entry.id) },
-		};
-	}
-	recordRefusal(state, { boundary, digest: call.digest });
+function rejectedDetail(
+	topic: PlanTopic,
+	{ confidence, verdict }: { confidence: number; verdict: string },
+	approved: readonly PlanTopic[],
+): ToolOutcome {
 	const rewrite = confidence < POLICY.minConfidenceToApprove ? undefined
 		: verdict === "missing_operation" ? REWRITE_TASK.missing_outcome
 		: verdict === "missing_check" ? REWRITE_TASK.missing_check : undefined;
 	return {
 		ok: true,
 		text: `detail for '${topic.id}' is not approved: ${verdict} (confidence ${percent(confidence)}). ${rewrite ? `Task wording needs revision. ${rewrite}\nRequirement: ${topic.requirement}\nTask text:\n${topic.section}` : confidence < POLICY.minConfidenceToApprove || verdict === "unclear" ? "No specific defect is established. Recheck this section against its requirement." : "Revise only this section against the established scope or conflict."}\nThe other approved steps stand. Work may continue.`,
-		details: { kind: confidence < POLICY.minConfidenceToApprove || verdict === "unclear" ? "unclear" : "defect", verdict: PLAN_REVISE, step: topic.id, assessment: verdict, confidence, approvedDetails: draft.details.map(entry => entry.id), ...(rewrite === undefined ? {} : { rewrite, section: topic.section }) },
+		details: { kind: confidence < POLICY.minConfidenceToApprove || verdict === "unclear" ? "unclear" : "defect", verdict: PLAN_REVISE, step: topic.id, assessment: verdict, confidence, approvedDetails: approved.map(entry => entry.id), ...(rewrite === undefined ? {} : { rewrite, section: topic.section }) },
 	};
 }
 
@@ -2077,7 +1975,7 @@ async function finalizePlan(
 }
 
 /**
- * Plan review (FR-37): Jev first approves the step outline, then one detailed step at a time,
+ * Plan review (FR-37): Jev first approves the step outline, then individual or batched details,
  * and finally the complete artifact. Every call receives the original request, confirmed
  * requirements and the accepted context accumulated before that step.
  */
@@ -2509,10 +2407,11 @@ async function reviewPlannedWork(
 	const stale = (problem?: string) => problem === undefined
 		? unusable("the plan or work observations changed during review", "stale")
 		: unusable(problem, "stale", "inspect the current plan artifact and re-review changed sections only if the diagnostic is still needed");
-	if (!isCurrent()) return stale();
-	const topicAnswers = await Promise.all(topics.map(async topic => ({
-		topic,
-		answer: await askJudge(deps, state, { ...context, check: "plan_task", task: topic }, [
+	const tasks = [];
+	const lines: string[] = [];
+	for (const topic of topics) {
+		if (!isCurrent()) return stale();
+		const answer = await askJudge(deps, state, { ...context, check: "plan_task", task: topic }, [
 			{
 				name: "task_definition", mode: "choice",
 				instructions: "Review the task wording in task.section, independently of any completed work. Does it specify a concrete result and a verifiable check without routine owner approval? Do not invent details missing from the task. The separate requirement explains its purpose; it does not prove the task says how to check it.",
@@ -2533,12 +2432,8 @@ async function reviewPlannedWork(
 				options: basisChoices,
 			}]),
 			...cleanupQuestions(code),
-		], false),
-	})));
-	if (!isCurrent()) return stale();
-	const tasks = [];
-	const lines: string[] = [];
-	for (const { topic, answer } of topicAnswers) {
+		], false);
+		if (!isCurrent()) return stale();
 		if (!answer.ok && answer.kind === "stale") return stale(answer.problem);
 		if (!answer.ok) {
 			const status = failureStatus(answer);
@@ -3234,7 +3129,7 @@ function readAntiSlop(params: unknown): { ok: true; input: AntiSlopInput } | { o
 		}
 		if (claimIds.has(id)) return { ok: false, problem: `two claims share the id "${id}"` };
 		claimIds.add(id);
-		if (!containsNormalized(artifact, claimText)) {
+		if (!artifact.includes(claimText)) {
 			return { ok: false, problem: `claim "${id}" does not occur verbatim in the artifact` };
 		}
 		const rawEvidence = claimRecord?.["evidence"];
@@ -3307,10 +3202,10 @@ function readAntiSlop(params: unknown): { ok: true; input: AntiSlopInput } | { o
 			return { ok: false, problem: `the inference id "${id}" is already used` };
 		}
 		inferenceIds.add(id);
-		if (premises.some(premise => !containsNormalized(artifact, premise))) {
+		if (premises.some(premise => !artifact.includes(premise))) {
 			return { ok: false, problem: `inference "${id}" has a premise that does not occur verbatim in the artifact` };
 		}
-		if (!containsNormalized(artifact, conclusion)) {
+		if (!artifact.includes(conclusion)) {
 			return { ok: false, problem: `inference "${id}" conclusion does not occur verbatim in the artifact` };
 		}
 		inferences.push({ id, premises, warrant, conclusion });
@@ -3394,20 +3289,6 @@ export async function antiSlop(deps: ActivityDeps, state: JevState, params: unkn
 	const evidenceByClaim = input.claims.map(claim => verify === undefined ? claim.evidence : claim.evidence.filter(
 		item => item.source !== undefined && verify(item.source, item.quote)));
 	const priorFacts = input.claims.map(claim => claim.kind === "fact" ? deps.priorFact?.(input.artifact, claim.text) : undefined);
-	let protocolLines: string[] = [];
-	if (input.protocol !== undefined) {
-		const seen = shownAntiSlopProtocols.get(state) ?? new Set<string>();
-		if (seen.has(input.protocol.language)) {
-			protocolLines = [`Editing protocol (${input.protocol.language}) was already provided earlier in this session.`];
-		} else {
-			seen.add(input.protocol.language);
-			shownAntiSlopProtocols.set(state, seen);
-			protocolLines = [
-				`Editing protocol (${input.protocol.language}):`,
-				...input.protocol.steps.map((step, index) => `${index + 1}. ${step}`),
-			];
-		}
-	}
 	const fragments = input.artifact
 		.split(/\n\s*\n/)
 		.map(fragment => fragment.trim())
@@ -3801,6 +3682,18 @@ export async function antiSlop(deps: ActivityDeps, state: JevState, params: unkn
 	if (uncertain.length === 0) {
 		const localized = await localizeEditorialFindings(deps, state, input, findings);
 		if (localized?.ok === false && localized.kind === "stale") return judgeFailure(localized);
+	}
+	const protocolLines: string[] = [];
+	if (input.protocol !== undefined) {
+		const seen = shownAntiSlopProtocols.get(state) ?? new Set<string>();
+		const language = input.protocol.language;
+		if (seen.has(language)) {
+			protocolLines.push(`Editing protocol (${language}) was already provided earlier in this session.`);
+		} else {
+			seen.add(language);
+			shownAntiSlopProtocols.set(state, seen);
+			protocolLines.push(`Editing protocol (${language}):`, ...input.protocol.steps.map((step, index) => `${index + 1}. ${step}`));
+		}
 	}
 	const clipQuote = (quote: string | undefined): string =>
 		quote === undefined ? "undefined" : JSON.stringify(quote.length <= 300 ? quote : `${quote.slice(0, 300)}…`);

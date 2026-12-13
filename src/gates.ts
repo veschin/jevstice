@@ -285,6 +285,7 @@ function isProgramWriteOption(program: string, word: ShellWord): boolean {
 	const equals = word.text.indexOf("=");
 	if (equals > 0 && options[word.text.slice(0, equals)] === true) return true;
 	if (word.text.startsWith("--") || word.text.length < 2) return false;
+	if (program === "fd" && /^-[^-]*[xX]/u.test(word.text)) return true;
 	return options[word.text.slice(0, 2)] === true;
 }
 

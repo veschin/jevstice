@@ -235,7 +235,7 @@ then("the result calls for a detail review for each approved step", value => {
 	const w = setup(value);
 	expect(w.outcome?.details?.["phase"]).toBe("detail");
 	expect(w.outcome?.text).toContain("phase detail");
-	expect(w.outcome?.text).toContain("review exactly one approved step");
+	expect(w.outcome?.text).toContain("each approved step");
 });
 
 // Scenario 2 -----------------------------------------------------------------

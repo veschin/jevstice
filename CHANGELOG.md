@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.5.0 - 2026-12-13
+
 ### Fixed
 
 - Git reads preserve separate citations for each `git-rev://<rev>:<path>` and the working tree.
@@ -14,6 +16,8 @@
 
 ### Added
 
+- `jev_plan_review` can review disjoint plan sections together with `topics` in the detail phase.
+  The existing `topic` form still reviews one step. Approved steps survive a partial rejection.
 - Triage is automatic in ordinary main sessions: after the first turn, a judged request without a
   registered task is triaged once in the background, so requirements, plan review and the completion
   review always have the task they bind to. Subagent sessions are never triaged.
@@ -25,6 +29,10 @@
 
 ### Changed
 
+- Tool descriptions are shorter. The first `jev_anti_slop` review in each supported language
+  returns its editing protocol. Full quotes remain available in `details.findings`.
+- Read-only `fd` searches and output redirected to `/dev/null` no longer count as project writes.
+- Archive listings reuse verification for unchanged bytes and ignore macOS `.DS_Store` files.
 - Diagnostic tools are deactivated in spawned sessions, so a subagent carries none of their schemas.
 - `jev_anti_slop` multipart input takes `part.document` (every part text in index order); the tool
   computes the document digest itself and checks the reviewed artifact against `document[index-1]`.

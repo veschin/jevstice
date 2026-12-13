@@ -199,6 +199,12 @@ review always have the task they bind to. A later manual `jev_triage` reports th
 instead of judging again. Subagent sessions are never triaged and never receive the diagnostic
 tools.
 
+For `jev_plan_review`, submit the outline, review the details, then finalize the same plan.
+In the `detail` phase, pass `plan` (a `local://` URL), `evidence` and either `topic` for one
+step or `topics` for a batch. Each entry has `id`, `section` (a unique heading or the complete
+section), `paths` and the exact approved `requirement`. Sections must not overlap. If only
+some steps pass, the accepted details stand while you revise the others.
+
 ### Native integration
 
 - Approved obligations and approved plan steps are injected into the system prompt as a stable
@@ -293,7 +299,9 @@ when it can locate the issue reliably; otherwise it quotes the paragraph. Mark m
 with `severity: "blocker"` and preferences with `"warning"` (the default). These classifications
 do not authorize or prevent publication.
 
-The tool includes numbered Russian and English editing protocols with before-and-after examples.
+The first review in each supported language returns the numbered Russian or English editing
+protocol. Later reviews keep the protocol in `details.protocol`. Long quotations are shortened
+in the displayed findings only; `details.findings` retains the exact quotations.
 The executor follows the steps to preserve meaning, cut filler and repetition, replace formulaic
 sentence structures, and remove decorative symbols from editable prose. Quotations, names,
 uncertainty, code, mathematical notation, citations and useful Markdown remain intact.
