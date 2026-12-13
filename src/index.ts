@@ -27,7 +27,15 @@ function createJevExtension(): (pi: ExtensionHost) => void {
 		const resolveKey = memoizedApiKeyResolver(process.env);
 		const judge = createTypeSafeJudge({ resolveKey, model: POLICY.defaultModel });
 		// The host's `judge` role picks the model when it resolves one on the TypeSafe provider.
-		const judgeForModel = (model: string) => createTypeSafeJudge({ resolveKey, model });
+		const judgesByModel = new Map<string, ReturnType<typeof createTypeSafeJudge>>();
+		const judgeForModel = (model: string) => {
+			let cached = judgesByModel.get(model);
+			if (cached === undefined) {
+				cached = createTypeSafeJudge({ resolveKey, model });
+				judgesByModel.set(model, cached);
+			}
+			return cached;
+		};
 		createJevController({ judge, judgeForModel, config, zod: pi.zod, context: createContextArchive(process.cwd()) }).register(pi);
 	};
 }

@@ -6,6 +6,7 @@ import { DEFAULT_CONFIG } from "../src/config.js";
 import { createContextArchive } from "../src/context.js";
 import { createJevController } from "../src/controller.js";
 import { createDiagnosticResults } from "../src/diagnosticResults.js";
+import { factCheck } from "../src/factCheck.js";
 import { isConsequentialMutation, isNonMutatingCommand } from "../src/gates.js";
 import { createToolCatalog } from "../src/guidance.js";
 import { freshState, registerTask } from "../src/state.js";
@@ -206,5 +207,27 @@ describe("OMP + DeepSeek optimizations", () => {
 		}
 		expect(journal.read("result-1", binding)).toBeUndefined();
 		expect(journal.read("result-120", binding)).toBeDefined();
+	});
+
+	test("factCheck accepts omitted quote when statement matches artifact with normalized whitespace", async () => {
+		const judge = answeringJudge({
+			coverage: { label: "complete", confidence: 0.95 },
+			objective: { label: "answered", confidence: 0.95 },
+			fact_0: { label: "supported", confidence: 0.95 },
+			relevance_0: { label: "relevant", confidence: 0.95 },
+			section_0: { label: "relevant", confidence: 0.95 },
+		});
+		const outcome = await factCheck(
+			judge.judge,
+			freshState(),
+			{
+				artifact: "Latency   dropped\nby 40%.",
+				claims: [{ statement: "Latency dropped by 40%.", evidence: [{ source: "bench.log", quote: "latency -40%" }] }],
+			},
+			"Verify latency",
+			locator => locator === "bench.log" ? { kind: "local material", text: "Result: latency   -40%" } : undefined,
+		);
+		expect(outcome.ok).toBe(true);
+		expect(judge.calls.length).toBe(1);
 	});
 });
