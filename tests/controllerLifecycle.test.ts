@@ -293,12 +293,18 @@ test("re-observing the same request while two checks are queued does not stale e
 });
 
 describe("lean ordinary workflow", () => {
-	test("a quiet read does not receive the development manual", async () => {
+	test("a quiet read keeps a stable systemPrompt without the full development manual", async () => {
 		const { pi, ctx } = harness();
-		const [result] = await pi.emit("before_agent_start", {
+		const [quiet] = await pi.emit("before_agent_start", {
 			reason: "prompt", prompt: "Read the existing report", systemPrompt: ["host policy"],
 		}, ctx);
-		expect(result).toEqual({ systemPrompt: ["host policy"] });
+		const [judged] = await pi.emit("before_agent_start", {
+			reason: "prompt", prompt: "Implement the report", systemPrompt: ["host policy"],
+		}, ctx);
+		expect(quiet).toEqual(judged);
+		const prompt = (quiet as { systemPrompt: string[] }).systemPrompt.join("\n");
+		expect(prompt).toContain("host policy");
+		expect(prompt).not.toContain("jev_plan_review");
 	});
 
 	test("requirements can start a task without a separate triage call", async () => {

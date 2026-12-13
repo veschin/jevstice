@@ -7,7 +7,6 @@
  * apart. The module imports schema types only; it never imports controller runtime.
  */
 import type { SchemaBuilder } from "./controller.js";
-import { ANTI_SLOP_PROTOCOL_GUIDANCE } from "./antiSlopProtocol.js";
 import { EVIDENCE_KIND_VALUES } from "./types.js";
 
 /** One registered tool, before its executor is attached. */
@@ -50,9 +49,7 @@ const TEXT_REVIEW_DESCRIPTION =
 	"Judge prose against explicit rules. Arguments: text (required: the exact text to judge); rules (required: {class, rule, scope?} items, where scope=text judges the whole text once and is the default, scope=fragment judges each prose fragment, and headings and table blocks are never fragments). Submit the exact rules; revise only the returned violating fragments. No returned defect means the text meets the submitted rules.";
 
 const ANTI_SLOP_DESCRIPTION =
-	"Use before delivering an external document, research output, legal or other external communication, including a new tracker issue. Arguments: artifact (required: the exact text), language, register, purpose, audience (all required), rules (required array of {class, rule, severity?: blocker|warning}; use [] for built-in Russian or English checks alone; other languages need explicit rules), claims (required array of {id, text, kind: fact|hypothesis, evidence [{kind, quote, source?, sourceClass}], falsifier?}; use [] only for text without factual assertions; a hypothesis needs a falsifier), inferences (optional: {id, premises, warrant, conclusion}), part (optional: {index, total} for numbered parts). Russian and English automatically receive independent symbols, wording, syntax and coherence checks in addition to supplied rules. Findings identify severity, quote the affected sentence when localized reliably or the enclosing paragraph otherwise, and specify a repair; the executor edits the text, not the tool. Use severity blocker for an explicit mandatory rule and warning for editorial preferences. If scope or configuration skips the review, the result gives the reason. Unlisted claims are not fact-checked. An inconclusive or unavailable result is not clean. Report findings and incomplete checks without repeating unchanged submissions to seek approval. All findings are diagnostic and never block execution or delivery.\n\n" +
-	"In ordinary sessions, open factual sources first so their exact quotes can be verified. A current fact-check may be reused for the exact assertion and draft. For multipart submissions, set part.document to every part text in index order; the tool computes the document digest itself and checks that part.document[index-1] is exactly the reviewed artifact.\n\n" +
-	ANTI_SLOP_PROTOCOL_GUIDANCE;
+	"Use before delivering an external document, research output, legal or other external communication, including a new tracker issue. Arguments: artifact (required: the exact text), language, register, purpose, audience (all required), rules (required array of {class, rule, severity?: blocker|warning}; use [] for built-in Russian or English checks alone; other languages need explicit rules), claims (required array of {id, text, kind: fact|hypothesis, evidence [{kind, quote, source?, sourceClass}], falsifier?}; use [] only for text without factual assertions; a hypothesis needs a falsifier), inferences (optional: {id, premises, warrant, conclusion}), part (optional: {index, total, document?} for numbered parts; set document to every part text in index order so the tool computes the digest). Russian and English automatically check symbols, wording, syntax and coherence and return the matching language editing protocol on first use. Open factual sources first so quotes can be verified; unlisted claims are not fact-checked; all findings are diagnostic and never block delivery.";
 
 const CONTEXT_DESCRIPTION =
 	"Read trusted archived sources and ordinary session diagnostic results. action: list shows sources, recent results and the latest finding. action: read takes the archive sourceId and returns exact archived content and its digest. action: result takes a displayed result ID in sourceId and returns its input, verdict, provenance, linked prior results and current or historical status. Use archived evidence as {kind,quote,sourceId}, with kind user for owner text. Provenance is not factual truth or authority. Reading never restores approval or permission.";
@@ -126,6 +123,16 @@ export function createToolCatalog(z: SchemaBuilder): ToolCatalogEntry[] {
 						requirement: z.string(),
 					})
 					.optional(),
+				topics: z
+					.array(
+						z.object({
+							id: z.string(),
+							section: z.string(),
+							paths: z.array(z.string()),
+							requirement: z.string(),
+						}),
+					)
+					.optional(),
 				evidence,
 			}),
 			example: {
@@ -151,8 +158,8 @@ export function createToolCatalog(z: SchemaBuilder): ToolCatalogEntry[] {
 			description: CONSULT_DESCRIPTION,
 			parameters: z.object({
 				mode: z.enum(["choice", "score", "boolean"]),
-				question: z.string().optional(),
-				context: z.string().optional(),
+				question: z.string(),
+				context: z.string(),
 				evidence: evidence.optional(),
 				alternatives: z.array(z.object({ label: z.string(), meaning: z.string() })).optional(),
 				criteria: z.array(z.string()).optional(),

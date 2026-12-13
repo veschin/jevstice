@@ -401,12 +401,29 @@ export function createJevController(deps: ControllerDeps): JevController {
 	const diagnosticResults = new WeakMap<JevState, DiagnosticResults>();
 	const activeIssueDevelopment = new WeakSet<JevState>();
 	const pendingEffects = new Map<string, Map<string, PendingEffect>>();
+	const ownerSequences = new Map<string, number>();
+	const PENDING_EFFECT_TTL_MS = 10 * 60 * 1000;
+	const prunePendingEffects = (sessionId: string): number => {
+		const pending = pendingEffects.get(sessionId);
+		if (pending === undefined || pending.size === 0) return 0;
+		const cutoff = Date.now() - PENDING_EFFECT_TTL_MS;
+		for (const [jobId, effect] of pending) {
+			if (effect.startedAt < cutoff) pending.delete(jobId);
+		}
+		if (pending.size === 0) pendingEffects.delete(sessionId);
+		return pending.size;
+	};
+	const normalizeQuote = (value: string): string => value.normalize("NFC").replace(/\s+/g, " ").trim();
 	const objectiveOf = (state: JevState): string | undefined => state.task?.fingerprint ?? state.request?.text;
 	const executionTaskOf = (state: JevState): string | undefined => state.task?.request ?? state.request?.text.trim();
 	const bindingOf = (state: JevState): string => JSON.stringify([
 		objectiveOf(state), state.request?.text, state.ownerMessages.length, state.revision,
 		state.plan?.planUrl, state.plan?.planDigest, state.requirementsApproval?.items,
 		state.plan === undefined && state.planDraft?.outlineApproved ? state.planDraft.steps : null,
+	]);
+	// Excludes ownerMessages.length so diagnostic feedback survives the next owner prompt.
+	const feedbackBindingOf = (state: JevState): string => JSON.stringify([
+		objectiveOf(state), state.revision, state.plan?.planUrl, state.plan?.planDigest, state.requirementsApproval?.items,
 	]);
 	const outcomeBinding = (state: JevState): string => `${bindingOf(state)}:${observedEvidence.get(state)?.version ?? 0}`;
 	const resultBinding = (state: JevState, tool?: string): DiagnosticBinding => {
@@ -670,7 +687,9 @@ export function createJevController(deps: ControllerDeps): JevController {
 				if (typeof id !== "string" || typeof quote !== "string" || !quote.length) throw new Error("Source-bound evidence needs an id and an exact nonempty quote.");
 				if (deps.context === undefined) throw new Error("No source archive is available.");
 				const source = deps.context.read(id);
-				if (!source.content.includes(quote)) throw new Error(`The quote is absent from archived source ${id}.`);
+				if (!source.content.includes(quote) && !normalizeQuote(source.content).includes(normalizeQuote(quote))) {
+					throw new Error(`The quote is absent from archived source ${id}.`);
+				}
 				if (item["kind"] === "user" && source.kind !== "owner") throw new Error(`Source ${id} is not an authentic owner message.`);
 				selected.set(id, source);
 			}
@@ -697,9 +716,14 @@ export function createJevController(deps: ControllerDeps): JevController {
 		if (deps.context === undefined) return;
 		try {
 			const sessionId = sessionIdOf(ctx);
-			const existing = deps.context.list().filter(source => source.kind === "owner" && source.sessionId === sessionId);
-			const sequence = existing.reduce((maximum, source) => Math.max(maximum, source.sequence ?? 0), 0) + 1;
+			let previous = ownerSequences.get(sessionId);
+			if (previous === undefined) {
+				const existing = deps.context.list().filter(source => source.kind === "owner" && source.sessionId === sessionId);
+				previous = existing.reduce((maximum, source) => Math.max(maximum, source.sequence ?? 0), 0);
+			}
+			const sequence = previous + 1;
 			deps.context.put({ kind: "owner", origin, sessionId, content: text, sequence });
+			ownerSequences.set(sessionId, sequence);
 		} catch (error) {
 			const outcome: ToolOutcome = { ok: false, text: `Owner source was not archived: ${String(error)}`, details: { kind: "unavailable" } };
 			recordDiagnostic(state, outcome);
@@ -862,7 +886,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 										observedEvidence.delete(state);
 									}
 								}
-								if (name === "jev_acceptance" && (pendingEffects.get(sessionIdOf(ctx))?.size ?? 0) > 0) {
+								if (name === "jev_acceptance" && prunePendingEffects(sessionIdOf(ctx)) > 0) {
 									return { ok: false, text: "Acceptance is not checked while background effects are unobserved. Work and completion may continue.", details: { prerequisite: true } };
 								}
 							}
@@ -965,7 +989,8 @@ export function createJevController(deps: ControllerDeps): JevController {
 							return { ok: false, text: `Diagnostic unavailable: ${String(error)}. Work may continue.`, details: { kind: preparation.validated ? "unavailable" : "invalid" } };
 						}
 					};
-					const outcome = name === "jev_context" ? await execute() : await serialized(sessionIdOf(ctx), execute);
+					const concurrentTools = new Set(["jev_context", "jev_consult", "jev_search_relevance", "jev_text_review", "jev_review"]);
+					const outcome = concurrentTools.has(name) ? await execute() : await serialized(sessionIdOf(ctx), execute);
 					if (disabled(ctx)) return toolResponse(actionableResult(name, DISABLED_OUTCOME, params));
 					if (!current(ctx, state)) return toolResponse(actionableResult(name, { ok: false, text: STALE_MODE_REASON, details: { kind: "stale" } }, params));
 					recordActivityOutcome(state, name, outcome.ok);
@@ -1050,6 +1075,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 				states.delete(id); disabledSessions.delete(id); ownerInputPending.delete(id);
 				lastHostPrompt.delete(id); activityLocks.delete(id); modeUpdate.delete(id);
 				pendingEffects.delete(id);
+				ownerSequences.delete(id);
 				executionStarts.delete(id);
 			});
 			pi.on("input", (event, ctx) => {
@@ -1124,7 +1150,8 @@ export function createJevController(deps: ControllerDeps): JevController {
 					}
 				}
 				const obligations = obligationsGuidance(state);
-				return { systemPrompt: [...existing, ...(state.request?.weight === "judged" ? [LEAN_GUIDANCE] : []),
+				// Keep LEAN_GUIDANCE stable across quiet/judged turns to preserve LLM KV prefix cache.
+				return { systemPrompt: [...existing, LEAN_GUIDANCE,
 					...(researchTurns.get(state)?.required ? [FACT_CHECK_GUIDANCE] : []),
 					...(obligations === undefined ? [] : [obligations])] };
 			});
@@ -1180,7 +1207,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 				catch (error) { pi.logger?.warn?.("jevstice: could not archive a background diagnostic", error); }
 				const kind = diagnosticKind(outcome);
 				if (type === "jev.diagnostic" && (kind === "failed" || kind === "inconclusive")) {
-					modelFeedback.set(state, { binding: bindingOf(state), content, timestamp: Date.now() });
+					modelFeedback.set(state, { binding: feedbackBindingOf(state), content, timestamp: Date.now() });
 				}
 			};
 			const diagnoseAction = (ctx: unknown, state: JevState, tool: string, input: unknown, hostOutcome: { succeeded: boolean; observed: string }, sameTask = true): void => {
@@ -1199,11 +1226,13 @@ export function createJevController(deps: ControllerDeps): JevController {
 				const settle = (outcome: ToolOutcome): void => {
 					if (!current(ctx, state)) return;
 					if (bindingOf(state) !== binding) {
+						state.diagnostics!.checks.not_checked = Math.max(0, state.diagnostics!.checks.not_checked - 1);
+						state.diagnostics!.work.not_checked = Math.max(0, state.diagnostics!.work.not_checked - 1);
 						pi.appendEntry?.("jev.historical-diagnostic", { binding, action, outcome });
 						return;
 					}
-					state.diagnostics!.checks.not_checked -= 1;
-					state.diagnostics!.work.not_checked -= 1;
+					state.diagnostics!.checks.not_checked = Math.max(0, state.diagnostics!.checks.not_checked - 1);
+					state.diagnostics!.work.not_checked = Math.max(0, state.diagnostics!.work.not_checked - 1);
 					recordDiagnostic(state, outcome, true);
 					recordRecovery(state, "action-diagnostic", action, outcome);
 					publishDiagnostic(state, "jev.diagnostic", `Jev · ${tool} ${action.target.slice(0, 90)}`, outcome);
@@ -1282,7 +1311,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 
 			const diagnoseCompletion = (ctx: unknown, state: JevState): void => {
 				if (deps.autonomy !== undefined || state.task === undefined || state.pendingOwnerMessages?.length ||
-					(pendingEffects.get(sessionIdOf(ctx))?.size ?? 0) > 0) return;
+					prunePendingEffects(sessionIdOf(ctx)) > 0) return;
 				const evidence = evidenceFor(state);
 				if (evidence.length === 0 && state.plan === undefined && state.planDraft?.outlineApproved !== true) return;
 				const binding = outcomeBinding(state);
@@ -1315,7 +1344,7 @@ export function createJevController(deps: ControllerDeps): JevController {
 					(outcomeChecks.has(state) || outcomeInFlight.has(state)) ? await inspectPlanBinding(ctx, state) : undefined;
 				const outcome = state !== undefined && binding !== undefined && current(ctx, state) ? currentOutcome(state, binding) : undefined;
 				const feedback = state === undefined || disabled(ctx) ? undefined : modelFeedback.get(state);
-				const applicable = outcome ?? (state !== undefined && feedback?.binding === bindingOf(state) ? feedback : undefined);
+				const applicable = outcome ?? (state !== undefined && feedback?.binding === feedbackBindingOf(state) ? feedback : undefined);
 				if (applicable !== undefined) {
 					retained.push({ role: "custom", customType: "jev.feedback", content: "text" in applicable ? applicable.text : applicable.content,
 						display: false, timestamp: applicable.timestamp });

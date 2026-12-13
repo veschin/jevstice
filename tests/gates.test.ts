@@ -253,7 +253,7 @@ describe("T3 - what counts as a consequential change", () => {
 			`echo "$(pwd)"`,
 			"echo `pwd`",
 			"ls < notes.txt",
-			"git log 2>/dev/null",
+			"git log > /tmp/log.txt",
 			"ls &",
 			"S=ls; $S -la",
 			"S=grep; $S -n x notes.txt",
