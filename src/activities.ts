@@ -1820,7 +1820,8 @@ async function reviewPlanDetail(
 	if (!call.ok) return { ok: false, text: call.text, details: call.details };
 	if (!call.outcome.ok) return judgeFailure(call.outcome);
 	if (await deps.readArtifact(plan) !== artifact) {
-		return unusable("the plan artifact changed during detail judgment, so the answer no longer describes the submitted sections", "stale");
+		return unusable("the plan artifact changed during detail judgment, so the answer no longer describes the submitted sections",
+			"stale", "submit the call again with the current complete sections if the review is still needed");
 	}
 
 	const approved: string[] = [];
